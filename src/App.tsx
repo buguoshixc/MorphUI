@@ -108,6 +108,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const morphInputRef = useRef<HTMLInputElement>(null);
   const intentInputRef = useRef<HTMLTextAreaElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const activeSpecRef = useRef<MorphAppSpec | null>(null);
   const snapshotsRef = useRef<HistorySnapshot[]>([]);
   const snapshotIdxRef = useRef<number>(-1);
@@ -127,6 +128,10 @@ export default function App() {
     if (activeSpec?.themeAccent) root.setAttribute('data-accent', activeSpec.themeAccent);
     else root.removeAttribute('data-accent');
   }, [activeSpec?.themeAccent]);
+
+  useEffect(() => {
+    scrollContainerRef.current?.scrollTo({ top: 0 });
+  }, [activeSpec?.id]);
 
   useEffect(() => {
     try {
@@ -1041,7 +1046,7 @@ export default function App() {
         <main className="relative flex flex-1 flex-col overflow-hidden">
           {!activeSpec ? (
             /* Launcher Hero View */
-            <div className="flex-1 overflow-y-auto px-4 py-10 sm:px-8">
+            <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-4 py-10 sm:px-8">
               <div className="mx-auto max-w-4xl space-y-8">
                 <div className="space-y-3 text-center">
                   <div className="inline-flex items-center gap-2 rounded-full border border-accent/25 bg-accent/10 px-3 py-1 text-[11px] font-semibold text-accent">
@@ -1199,7 +1204,7 @@ export default function App() {
           ) : (
             /* Active Micro-App Surface */
             <>
-              <div className="flex-1 overflow-y-auto px-4 py-6 pb-48 sm:px-8">
+              <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-4 py-6 pb-48 sm:px-8">
                 <div className="mx-auto max-w-5xl space-y-5">
                   {/* Live App Header */}
                   <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-4">

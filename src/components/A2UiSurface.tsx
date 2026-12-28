@@ -724,9 +724,10 @@ const DataTableView: React.FC<{
                           <input
                             type={f.type === 'date' ? 'date' : 'text'}
                             value={val ?? ''}
+                            title={String(val ?? '')}
                             onChange={(e) => actions.onUpdateRecord(coll.id, row.id, { [f.id]: e.target.value })}
                             className={`w-full rounded bg-transparent px-1.5 py-0.5 text-xs text-ink hover:bg-panel-2 focus:bg-panel focus:outline-none focus:ring-1 focus:ring-accent ${
-                              f.type === 'text' ? 'min-w-[160px]' : 'min-w-[96px]'
+                              f.type === 'text' ? 'min-w-[210px]' : 'min-w-[104px]'
                             }`}
                           />
                         )
