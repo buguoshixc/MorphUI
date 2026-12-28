@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, Cpu, Loader2, PlugZap, X, XCircle } from 'lucide-react';
 import type { LlmConfig } from '@shared/llmAdapter';
 import { testModelEndpoint } from '@/services/aguiClient';
@@ -22,6 +22,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, config, onCl
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; latencyMs: number; message: string } | null>(null);
 
+  useEffect(() => {
+    if (open) {
+      setDraft(config);
+      setTestResult(null);
+    }
+  }, [open, config]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const handleTest = async () => {
@@ -33,7 +49,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, config, onCl
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-sm">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-sm"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div className="w-full max-w-lg rounded-2xl border border-line bg-panel p-6 shadow-pop">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">

@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import type { ChartType } from '@shared/a2ui';
 import type { EvaluatedChartData } from '@shared/runtime';
-import { formatCompact, niceMax } from '@shared/formula';
+import { formatCompact, niceAxisRange, niceMax } from '@shared/formula';
 
 interface SvgChartProps {
   chartType: ChartType;
   data: EvaluatedChartData;
   height?: number;
+  stacked?: boolean;
 }
 
 const DONUT_COLORS = ['#059669', '#2563eb', '#d97706', '#7c3aed', '#e11d48', '#0891b2', '#64748b'];
@@ -15,7 +16,7 @@ function truncate(text: string, max = 14): string {
   return text.length > max ? `${text.slice(0, max - 1)}…` : text;
 }
 
-export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 260 }) => {
+export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 260, stacked = false }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   if (!data.categories.length || !data.series.length) {
@@ -28,7 +29,8 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
 
   if (chartType === 'donut') {
     const s = data.series[0];
-    const total = s.values.reduce((acc, v) => acc + Math.max(0, v), 0) || 1;
+    const absVals = s.values.map((v) => Math.max(0, v));
+    const total = absVals.reduce((acc, v) => acc + v, 0) || 1;
     const radius = 78;
     const strokeWidth = 26;
     const circumference = 2 * Math.PI * radius;
@@ -40,7 +42,7 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
           <svg width="210" height="210" viewBox="0 0 210 210" className="-rotate-90">
             <circle cx="105" cy="105" r={radius} fill="none" stroke="rgb(var(--c-border))" strokeWidth={strokeWidth} />
             {data.categories.map((cat, idx) => {
-              const val = Math.max(0, s.values[idx] ?? 0);
+              const val = absVals[idx] ?? 0;
               const frac = val / total;
               const dash = frac * circumference;
               const segOffset = offset;
@@ -48,7 +50,7 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
               const isHover = hoverIdx === idx;
               return (
                 <circle
-                  key={cat}
+                  key={`${cat}-${idx}`}
                   cx="105"
                   cy="105"
                   r={radius}
@@ -79,7 +81,7 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
             const pct = Math.round((Math.max(0, val) / total) * 1000) / 10;
             return (
               <div
-                key={cat}
+                key={`${cat}-${idx}`}
                 onMouseEnter={() => setHoverIdx(idx)}
                 onMouseLeave={() => setHoverIdx(null)}
                 className={`flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
@@ -106,31 +108,34 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
 
   if (chartType === 'horizontal-bar') {
     const s = data.series[0];
-    const maxRaw = Math.max(...s.values.map((v) => Math.max(0, v)), 1);
-    const { max } = niceMax(maxRaw, 4);
+    const maxAbs = Math.max(...s.values.map((v) => Math.abs(v)), 1);
+    const { max } = niceMax(maxAbs, 4);
 
     return (
       <div className="space-y-3 py-1">
         {data.categories.map((cat, idx) => {
           const val = s.values[idx] ?? 0;
-          const pct = Math.max(2, Math.min(100, (Math.max(0, val) / max) * 100));
+          const isNeg = val < 0;
+          const pct = Math.max(2, Math.min(100, (Math.abs(val) / max) * 100));
           return (
             <div
-              key={cat}
+              key={`${cat}-${idx}`}
               onMouseEnter={() => setHoverIdx(idx)}
               onMouseLeave={() => setHoverIdx(null)}
               className="group space-y-1"
             >
               <div className="flex items-center justify-between text-xs">
                 <span className="truncate font-medium text-ink">{cat}</span>
-                <span className="ml-2 font-mono font-semibold text-ink">{formatCompact(val)}</span>
+                <span className={`ml-2 font-mono font-semibold ${isNeg ? 'text-rose-600 dark:text-rose-400' : 'text-ink'}`}>
+                  {formatCompact(val)}
+                </span>
               </div>
               <div className="h-3 w-full overflow-hidden rounded-full bg-panel-2">
                 <div
                   className="h-full rounded-full transition-all duration-300"
                   style={{
                     width: `${pct}%`,
-                    backgroundColor: s.color,
+                    backgroundColor: isNeg ? '#e11d48' : s.color,
                     opacity: hoverIdx === null || hoverIdx === idx ? 1 : 0.45,
                   }}
                 />
@@ -142,23 +147,47 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
     );
   }
 
-  // Vertical Bar & Line charts
-  const allValues = data.series.flatMap((s) => s.values);
-  const maxRaw = Math.max(...allValues, 1);
-  const { max, step } = niceMax(maxRaw, 4);
+  // Vertical Bar & Line charts (with full negative + stacked support)
+  const n = data.categories.length;
+  let minRaw = 0;
+  let maxRaw = 0;
+
+  if (chartType === 'bar' && stacked && data.series.length > 1) {
+    for (let i = 0; i < n; i++) {
+      let posSum = 0;
+      let negSum = 0;
+      for (const s of data.series) {
+        const v = s.values[i] ?? 0;
+        if (v >= 0) posSum += v;
+        else negSum += v;
+      }
+      if (posSum > maxRaw) maxRaw = posSum;
+      if (negSum < minRaw) minRaw = negSum;
+    }
+  } else {
+    const allValues = data.series.flatMap((s) => s.values);
+    minRaw = Math.min(0, ...allValues);
+    maxRaw = Math.max(0, ...allValues);
+  }
+
+  const { min, max, step } = niceAxisRange(minRaw, maxRaw, 4);
   const ticks: number[] = [];
-  for (let v = 0; v <= max + step * 0.001; v += step) ticks.push(Math.round(v * 100) / 100);
+  for (let v = min; v <= max + step * 0.001; v += step) {
+    const rounded = Math.round(v * 1000) / 1000;
+    ticks.push(Object.is(rounded, -0) ? 0 : rounded);
+  }
 
   const W = 720;
   const H = Math.max(220, height);
-  const pad = { top: 20, right: 20, bottom: 38, left: 56 };
+  const pad = { top: 20, right: 20, bottom: 38, left: 60 };
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
+  const span = Math.max(1e-9, max - min);
 
-  const yPos = (val: number) => pad.top + plotH - (Math.max(0, val) / max) * plotH;
+  const yPos = (val: number) => pad.top + plotH - ((val - min) / span) * plotH;
+  const zeroY = yPos(0);
 
   if (chartType === 'line') {
-    const n = data.categories.length;
     const xPos = (i: number) => (n <= 1 ? pad.left + plotW / 2 : pad.left + (i / (n - 1)) * plotW);
     const labelStride = n > 12 ? Math.ceil(n / 8) : 1;
 
@@ -187,9 +216,18 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
         <svg viewBox={`0 0 ${W} ${H}`} className="w-full overflow-visible">
           {ticks.map((t) => {
             const y = yPos(t);
+            const isZero = t === 0 && min < 0;
             return (
               <g key={t}>
-                <line x1={pad.left} y1={y} x2={W - pad.right} y2={y} stroke="rgb(var(--c-border))" strokeDasharray="3 3" />
+                <line
+                  x1={pad.left}
+                  y1={y}
+                  x2={W - pad.right}
+                  y2={y}
+                  stroke={isZero ? 'rgb(var(--c-muted))' : 'rgb(var(--c-border))'}
+                  strokeWidth={isZero ? 1.4 : 1}
+                  strokeDasharray={isZero ? undefined : '3 3'}
+                />
                 <text x={pad.left - 8} y={y + 4} textAnchor="end" className="fill-muted font-mono text-[11px]">
                   {formatCompact(t)}
                 </text>
@@ -197,13 +235,26 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
             );
           })}
 
+          {hoverIdx !== null && (
+            <line
+              x1={xPos(hoverIdx)}
+              y1={pad.top}
+              x2={xPos(hoverIdx)}
+              y2={pad.top + plotH}
+              stroke="rgb(var(--c-accent))"
+              strokeWidth={1.2}
+              strokeDasharray="4 3"
+              opacity={0.7}
+            />
+          )}
+
           {data.series.map((s, sIdx) => {
             const pts = s.values.map((v, i) => `${xPos(i)},${yPos(v)}`).join(' ');
             const areaPath =
               sIdx === 0 && n > 1
                 ? `M ${xPos(0)},${yPos(s.values[0])} ${s.values
                     .map((v, i) => `L ${xPos(i)},${yPos(v)}`)
-                    .join(' ')} L ${xPos(n - 1)},${pad.top + plotH} L ${xPos(0)},${pad.top + plotH} Z`
+                    .join(' ')} L ${xPos(n - 1)},${zeroY} L ${xPos(0)},${zeroY} Z`
                 : null;
             return (
               <g key={s.id}>
@@ -225,7 +276,7 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
           })}
 
           {data.categories.map((cat, i) => (
-            <g key={cat}>
+            <g key={`${cat}-${i}`}>
               {i % labelStride === 0 || i === n - 1 ? (
                 <text x={xPos(i)} y={H - 10} textAnchor="middle" className="fill-muted text-[11px]">
                   {truncate(cat, 10)}
@@ -248,12 +299,11 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
     );
   }
 
-  // Vertical Bar chart
-  const n = data.categories.length;
+  // Vertical Bar chart (grouped or stacked, with negative value baseline)
   const groupW = plotW / Math.max(n, 1);
   const seriesCount = data.series.length;
   const barGap = 4;
-  const maxBarW = Math.min(44, (groupW * 0.72) / seriesCount);
+  const maxBarW = stacked ? Math.min(52, groupW * 0.65) : Math.min(44, (groupW * 0.72) / seriesCount);
 
   return (
     <div className="space-y-2">
@@ -280,9 +330,18 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full overflow-visible">
         {ticks.map((t) => {
           const y = yPos(t);
+          const isZero = t === 0 && min < 0;
           return (
             <g key={t}>
-              <line x1={pad.left} y1={y} x2={W - pad.right} y2={y} stroke="rgb(var(--c-border))" strokeDasharray="3 3" />
+              <line
+                x1={pad.left}
+                y1={y}
+                x2={W - pad.right}
+                y2={y}
+                stroke={isZero ? 'rgb(var(--c-muted))' : 'rgb(var(--c-border))'}
+                strokeWidth={isZero ? 1.4 : 1}
+                strokeDasharray={isZero ? undefined : '3 3'}
+              />
               <text x={pad.left - 8} y={y + 4} textAnchor="end" className="fill-muted font-mono text-[11px]">
                 {formatCompact(t)}
               </text>
@@ -292,29 +351,53 @@ export const SvgChart: React.FC<SvgChartProps> = ({ chartType, data, height = 26
 
         {data.categories.map((cat, idx) => {
           const gx = pad.left + idx * groupW + groupW / 2;
-          const totalBarsW = seriesCount * maxBarW + (seriesCount - 1) * barGap;
+          const totalBarsW = stacked ? maxBarW : seriesCount * maxBarW + (seriesCount - 1) * barGap;
           const startX = gx - totalBarsW / 2;
+          let posBase = 0;
+          let negBase = 0;
 
           return (
             <g
-              key={cat}
+              key={`${cat}-${idx}`}
               onMouseEnter={() => setHoverIdx(idx)}
               onMouseLeave={() => setHoverIdx(null)}
               className="cursor-pointer"
             >
               {data.series.map((s, sIdx) => {
                 const val = s.values[idx] ?? 0;
-                const y = yPos(val);
-                const barH = Math.max(2, pad.top + plotH - y);
+                if (stacked) {
+                  const fromVal = val >= 0 ? posBase : negBase;
+                  const toVal = fromVal + val;
+                  if (val >= 0) posBase = toVal;
+                  else negBase = toVal;
+                  const yTop = Math.min(yPos(fromVal), yPos(toVal));
+                  const barH = Math.max(2, Math.abs(yPos(toVal) - yPos(fromVal)));
+                  return (
+                    <rect
+                      key={s.id}
+                      x={startX}
+                      y={yTop}
+                      width={maxBarW}
+                      height={barH}
+                      rx={3}
+                      fill={s.color}
+                      opacity={hoverIdx === null || hoverIdx === idx ? 0.92 : 0.45}
+                      className="transition-opacity duration-150"
+                    />
+                  );
+                }
+                const yVal = yPos(val);
+                const yTop = Math.min(zeroY, yVal);
+                const barH = Math.max(2, Math.abs(yVal - zeroY));
                 return (
                   <rect
                     key={s.id}
                     x={startX + sIdx * (maxBarW + barGap)}
-                    y={y}
+                    y={yTop}
                     width={maxBarW}
                     height={barH}
                     rx={4}
-                    fill={s.color}
+                    fill={val < 0 ? '#e11d48' : s.color}
                     opacity={hoverIdx === null || hoverIdx === idx ? 0.92 : 0.45}
                     className="transition-opacity duration-150"
                   />

@@ -1,21 +1,36 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  BarChart3,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Download,
+  Filter,
+  GripVertical,
   Info,
+  Kanban,
+  LayoutGrid,
+  LineChart,
+  PieChart,
   Plus,
   Search,
   Sparkles,
+  Table2,
   Trash2,
   Trophy,
+  X,
 } from 'lucide-react';
 import type {
   CalloutNode,
   CardGridNode,
   ChartNode,
+  ChartType,
   ControlsNode,
   DataTableNode,
   DecisionMatrixNode,
@@ -23,6 +38,7 @@ import type {
   KanbanNode,
   KpiRowNode,
   MorphAppSpec,
+  ProgressListNode,
   QuickAddNode,
   SurfaceNode,
   Tone,
@@ -41,6 +57,7 @@ import {
   compareOperator,
   evaluateChartData,
   evaluateDecisionMatrix,
+  evaluateProgressList,
   matchCellHighlight,
   matchesViewFilter,
   resolveCollectionRecords,
@@ -52,10 +69,22 @@ export interface SurfaceActions {
   onAddRecord: (collectionId: string, record: Record<string, any>) => void;
   onUpdateRecord: (collectionId: string, recordId: string, patch: Record<string, any>) => void;
   onDeleteRecord: (collectionId: string, recordId: string) => void;
+  onClearFilter?: () => void;
+  onMoveNode?: (nodeId: string, direction: 'up' | 'down') => void;
+  onRemoveNode?: (nodeId: string) => void;
+  onChangeChartType?: (nodeId: string, chartType: ChartType) => void;
+  onSwitchCollectionView?: (nodeId: string, targetType: 'data-table' | 'kanban' | 'card-grid') => void;
 }
 
 interface A2UiSurfaceProps {
   spec: MorphAppSpec;
+  actions: SurfaceActions;
+}
+
+interface BlockControlsMeta {
+  nodeId: string;
+  index: number;
+  total: number;
   actions: SurfaceActions;
 }
 
@@ -68,6 +97,15 @@ const TONE_BADGE: Record<Tone, string> = {
   neutral: 'bg-panel-2 text-muted border-line',
 };
 
+const TONE_BAR: Record<Tone, string> = {
+  accent: 'bg-accent',
+  success: 'bg-emerald-500',
+  warning: 'bg-amber-500',
+  danger: 'bg-rose-500',
+  info: 'bg-blue-500',
+  neutral: 'bg-slate-400',
+};
+
 const HIGHLIGHT_CELL: Record<'danger' | 'warning' | 'success' | 'info', string> = {
   danger: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 font-semibold ring-1 ring-inset ring-rose-500/30',
   warning: 'bg-amber-500/12 text-amber-700 dark:text-amber-300 font-semibold ring-1 ring-inset ring-amber-500/30',
@@ -75,34 +113,160 @@ const HIGHLIGHT_CELL: Record<'danger' | 'warning' | 'success' | 'info', string> 
   info: 'bg-blue-500/12 text-blue-700 dark:text-blue-300 font-semibold ring-1 ring-inset ring-blue-500/30',
 };
 
-const CardShell: React.FC<{ title?: string; subtitle?: string; right?: React.ReactNode; children: React.ReactNode }> = ({
-  title,
-  subtitle,
-  right,
-  children,
-}) => (
-  <section className="animate-fade-up rounded-xl border border-line bg-panel p-5 shadow-card">
-    {(title || right) && (
+const BlockToolbar: React.FC<{ meta?: BlockControlsMeta }> = ({ meta }) => {
+  if (!meta) return null;
+  const { nodeId, index, total, actions } = meta;
+  if (!actions.onMoveNode && !actions.onRemoveNode) return null;
+  return (
+    <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/block:opacity-100 focus-within:opacity-100">
+      {actions.onMoveNode && (
+        <>
+          <button
+            type="button"
+            disabled={index === 0}
+            onClick={() => actions.onMoveNode!(nodeId, 'up')}
+            title="上移区块"
+            className="rounded p-1 text-faint hover:bg-panel-2 hover:text-ink disabled:opacity-25"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={index >= total - 1}
+            onClick={() => actions.onMoveNode!(nodeId, 'down')}
+            title="下移区块"
+            className="rounded p-1 text-faint hover:bg-panel-2 hover:text-ink disabled:opacity-25"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
+        </>
+      )}
+      {actions.onRemoveNode && total > 1 && (
+        <button
+          type="button"
+          onClick={() => actions.onRemoveNode!(nodeId)}
+          title="移除此区块（支持撤销）"
+          className="rounded p-1 text-faint hover:bg-rose-500/10 hover:text-rose-600"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  );
+};
+
+const ViewSwitcher: React.FC<{
+  active: 'data-table' | 'kanban' | 'card-grid';
+  nodeId: string;
+  onSwitch?: SurfaceActions['onSwitchCollectionView'];
+}> = ({ active, nodeId, onSwitch }) => {
+  if (!onSwitch) return null;
+  const items: Array<{ key: 'data-table' | 'kanban' | 'card-grid'; label: string; icon: React.ReactNode }> = [
+    { key: 'data-table', label: '表格', icon: <Table2 className="h-3 w-3" /> },
+    { key: 'kanban', label: '看板', icon: <Kanban className="h-3 w-3" /> },
+    { key: 'card-grid', label: '卡片', icon: <LayoutGrid className="h-3 w-3" /> },
+  ];
+  return (
+    <div className="inline-flex items-center rounded-lg border border-line bg-panel-2/60 p-0.5">
+      {items.map((it) => (
+        <button
+          key={it.key}
+          type="button"
+          onClick={() => it.key !== active && onSwitch(nodeId, it.key)}
+          title={`切换为${it.label}视图`}
+          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+            active === it.key ? 'bg-panel text-accent shadow-sm' : 'text-muted hover:text-ink'
+          }`}
+        >
+          {it.icon}
+          <span className="hidden sm:inline">{it.label}</span>
+        </button>
+      ))}
+    </div>
+  );
+};
+
+const CardShell: React.FC<{
+  title?: string;
+  subtitle?: string;
+  right?: React.ReactNode;
+  meta?: BlockControlsMeta;
+  children: React.ReactNode;
+}> = ({ title, subtitle, right, meta, children }) => (
+  <section className="group/block animate-fade-up rounded-xl border border-line bg-panel p-5 shadow-card">
+    {(title || right || meta) && (
       <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
-        <div>
+        <div className="min-w-0">
           {title && <h3 className="text-sm font-semibold tracking-tight text-ink">{title}</h3>}
           {subtitle && <p className="mt-0.5 text-xs text-muted">{subtitle}</p>}
         </div>
-        {right}
+        <div className="flex flex-wrap items-center gap-2">
+          {right}
+          <BlockToolbar meta={meta} />
+        </div>
       </div>
     )}
     {children}
   </section>
 );
 
+/* ---- Numeric Inline Cell Input (smooth typing without premature 0 coercion) ---- */
+const NumericCellInput: React.FC<{
+  value: unknown;
+  onCommit: (num: number) => void;
+}> = ({ value, onCommit }) => {
+  const [focused, setFocused] = useState(false);
+  const [text, setText] = useState(String(value ?? ''));
+
+  useEffect(() => {
+    if (!focused) {
+      setText(value === null || value === undefined ? '' : String(value));
+    }
+  }, [value, focused]);
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      value={text}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => {
+        const next = e.target.value;
+        setText(next);
+        if (next.trim() !== '' && next !== '-' && next !== '.' && next !== '-.') {
+          const parsed = Number(next);
+          if (Number.isFinite(parsed)) onCommit(parsed);
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        const parsed = Number(text);
+        if (text.trim() === '' || !Number.isFinite(parsed)) {
+          setText(String(value ?? 0));
+        } else if (parsed !== value) {
+          onCommit(parsed);
+        }
+      }}
+      className="w-full min-w-[76px] rounded bg-transparent px-1.5 py-0.5 font-mono text-xs text-ink hover:bg-panel-2 focus:bg-panel focus:outline-none focus:ring-1 focus:ring-accent"
+    />
+  );
+};
+
 /* ---- KPI Row ---- */
-const KpiRowView: React.FC<{ spec: MorphAppSpec; node: KpiRowNode }> = ({ spec, node }) => {
+const KpiRowView: React.FC<{ spec: MorphAppSpec; node: KpiRowNode; meta?: BlockControlsMeta }> = ({ spec, node, meta }) => {
   const env = useMemo(() => buildFormulaEnv(spec), [spec]);
   const vars = useMemo(() => buildVarsMap(spec), [spec]);
 
   return (
-    <section className="animate-fade-up">
-      {node.title && <h3 className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-muted">{node.title}</h3>}
+    <section className="group/block animate-fade-up">
+      <div className="mb-2.5 flex items-center justify-between gap-2">
+        {node.title ? (
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-muted">{node.title}</h3>
+        ) : (
+          <span />
+        )}
+        <BlockToolbar meta={meta} />
+      </div>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         {node.items.map((item, idx) => {
           const val = evaluateFormula(item.formula, env);
@@ -113,18 +277,7 @@ const KpiRowView: React.FC<{ spec: MorphAppSpec; node: KpiRowNode }> = ({ spec, 
               tone = item.thresholdRule.tone ?? 'warning';
             }
           }
-          const accentBar =
-            tone === 'success'
-              ? 'bg-emerald-500'
-              : tone === 'danger'
-                ? 'bg-rose-500'
-                : tone === 'warning'
-                  ? 'bg-amber-500'
-                  : tone === 'info'
-                    ? 'bg-blue-500'
-                    : tone === 'accent'
-                      ? 'bg-accent'
-                      : 'bg-slate-400/60';
+          const accentBar = TONE_BAR[tone] ?? 'bg-slate-400/60';
           return (
             <div
               key={item.id ?? idx}
@@ -149,7 +302,8 @@ const ControlsView: React.FC<{
   spec: MorphAppSpec;
   node: ControlsNode;
   onUpdateVariable: SurfaceActions['onUpdateVariable'];
-}> = ({ spec, node, onUpdateVariable }) => {
+  meta?: BlockControlsMeta;
+}> = ({ spec, node, onUpdateVariable, meta }) => {
   const vars = node.variableIds
     .map((id) => spec.variables.find((v) => v.id === id))
     .filter((v): v is NonNullable<typeof v> => Boolean(v));
@@ -163,7 +317,7 @@ const ControlsView: React.FC<{
         : 'grid-cols-1 sm:grid-cols-2';
 
   return (
-    <CardShell title={node.title ?? '动态交互参数'} subtitle={node.subtitle}>
+    <CardShell title={node.title ?? '动态交互参数'} subtitle={node.subtitle} meta={meta}>
       <div className={`grid gap-4 ${colClass}`}>
         {vars.map((v) => (
           <div key={v.id} className="rounded-lg border border-line/80 bg-panel-2/40 p-3.5">
@@ -243,8 +397,54 @@ const ControlsView: React.FC<{
   );
 };
 
+/* ---- Progress List ---- */
+const ProgressListView: React.FC<{ spec: MorphAppSpec; node: ProgressListNode; meta?: BlockControlsMeta }> = ({
+  spec,
+  node,
+  meta,
+}) => {
+  const items = useMemo(() => evaluateProgressList(spec, node), [spec, node]);
+  if (!items.length) return null;
+
+  return (
+    <CardShell title={node.title ?? '目标与进度追踪'} subtitle={node.subtitle} meta={meta}>
+      <div className="space-y-3.5">
+        {items.map((item) => (
+          <div key={item.id} className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="min-w-0">
+                <span className="font-semibold text-ink">{item.label}</span>
+                {item.subtitle && <span className="ml-2 text-[11px] text-faint">{item.subtitle}</span>}
+              </div>
+              <div className="flex items-center gap-2 font-mono">
+                <span className="text-muted">
+                  {formatValue(item.current, 'number')} / {formatValue(item.target, 'number')}
+                  {item.unit ? ` ${item.unit}` : ''}
+                </span>
+                <span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${TONE_BADGE[item.tone]}`}>
+                  {item.percent}%
+                </span>
+              </div>
+            </div>
+            <div className="h-2.5 w-full overflow-hidden rounded-full bg-panel-2">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${TONE_BAR[item.tone]}`}
+                style={{ width: `${Math.max(2, Math.min(100, item.percent))}%` }}
+              />
+            </div>
+          </div>
+        ))}
+      </div>
+    </CardShell>
+  );
+};
+
 /* ---- Decision Matrix ---- */
-const DecisionMatrixView: React.FC<{ spec: MorphAppSpec; node: DecisionMatrixNode }> = ({ spec, node }) => {
+const DecisionMatrixView: React.FC<{ spec: MorphAppSpec; node: DecisionMatrixNode; meta?: BlockControlsMeta }> = ({
+  spec,
+  node,
+  meta,
+}) => {
   const ranked = useMemo(() => evaluateDecisionMatrix(spec, node), [spec, node]);
   if (!ranked.length) return null;
 
@@ -252,6 +452,7 @@ const DecisionMatrixView: React.FC<{ spec: MorphAppSpec; node: DecisionMatrixNod
     <CardShell
       title={node.title ?? '加权决策排名矩阵'}
       subtitle={node.subtitle ?? '实时按权重归一化计算综合得分，拖动上方权重滑块即时重排'}
+      meta={meta}
     >
       <div className="space-y-3">
         {ranked.map((row) => {
@@ -296,7 +497,10 @@ const DecisionMatrixView: React.FC<{ spec: MorphAppSpec; node: DecisionMatrixNod
                     key={b.field}
                     className="inline-flex items-center gap-1.5 rounded-md border border-line bg-panel px-2 py-0.5 text-[11px] text-muted"
                   >
-                    <span>{b.label}</span>
+                    <span>
+                      {b.label}
+                      {b.direction === 'lower' && <span className="ml-0.5 text-[10px] text-accent" title="越低越优">↓</span>}
+                    </span>
                     <span className="font-mono font-semibold text-ink">{b.rawValue}</span>
                     <span className="font-mono text-faint">({Math.round(b.normalizedWeight * 100)}%)</span>
                   </span>
@@ -315,10 +519,16 @@ const DataTableView: React.FC<{
   spec: MorphAppSpec;
   node: DataTableNode;
   actions: SurfaceActions;
-}> = ({ spec, node, actions }) => {
+  meta?: BlockControlsMeta;
+}> = ({ spec, node, actions, meta }) => {
   const coll = spec.collections.find((c) => c.id === node.collectionId);
   const [search, setSearch] = useState('');
   const [sort, setSort] = useState<{ field: string; dir: 'asc' | 'desc' } | null>(node.defaultSort ?? null);
+  const [page, setPage] = useState(1);
+
+  useEffect(() => {
+    setSort(node.defaultSort ?? null);
+  }, [node.defaultSort?.field, node.defaultSort?.dir]);
 
   const vars = useMemo(() => buildVarsMap(spec), [spec]);
   const allRows = useMemo(
@@ -351,6 +561,35 @@ const DataTableView: React.FC<{
     }
     return rows;
   }, [allRows, search, sort, fields]);
+
+  const pageSize = Math.max(3, node.pageSize ?? 12);
+  const totalPages = Math.max(1, Math.ceil(displayedRows.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+
+  useEffect(() => {
+    setPage(1);
+  }, [search, spec.id, coll?.id, spec.filter?.field, spec.filter?.value]);
+
+  const pageRows = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return displayedRows.slice(start, start + pageSize);
+  }, [displayedRows, safePage, pageSize]);
+
+  const summaryByField = useMemo(() => {
+    const map = new Map<string, { label: string; formatted: string }>();
+    if (displayedRows.length <= 1) return map;
+    for (const f of fields) {
+      if (!isNumericFieldType(f.type)) continue;
+      const nums = displayedRows.map((r) => toNumber(r[f.id]));
+      const sum = nums.reduce((a, b) => a + b, 0);
+      if (f.type === 'percent') {
+        map.set(f.id, { label: '均值', formatted: formatValue(sum / nums.length, 'percent') });
+      } else {
+        map.set(f.id, { label: '合计', formatted: formatValue(sum, f.type === 'currency' ? 'currency' : 'number') });
+      }
+    }
+    return map;
+  }, [displayedRows, fields]);
 
   if (!coll) return null;
 
@@ -385,8 +624,12 @@ const DataTableView: React.FC<{
     <CardShell
       title={node.title ?? coll.name}
       subtitle={node.subtitle}
+      meta={meta}
       right={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {!coll.dynamic && (
+            <ViewSwitcher active="data-table" nodeId={node.id} onSwitch={actions.onSwitchCollectionView} />
+          )}
           {node.filterable && (
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-faint" />
@@ -395,7 +638,7 @@ const DataTableView: React.FC<{
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="筛选记录..."
-                className="w-36 rounded-lg border border-line bg-panel-2/60 py-1 pl-8 pr-2.5 text-xs text-ink placeholder:text-faint focus:border-accent focus:outline-none sm:w-48"
+                className="w-36 rounded-lg border border-line bg-panel-2/60 py-1 pl-8 pr-2.5 text-xs text-ink placeholder:text-faint focus:border-accent focus:outline-none sm:w-44"
               />
             </div>
           )}
@@ -423,7 +666,11 @@ const DataTableView: React.FC<{
                 >
                   <span className="inline-flex items-center gap-1">
                     {f.label}
-                    {f.computedFormula && <Sparkles className="h-3 w-3 text-accent" />}
+                    {f.computedFormula && (
+                      <span title={`公式：${f.computedFormula}`}>
+                        <Sparkles className="h-3 w-3 text-accent" />
+                      </span>
+                    )}
                     {sort?.field === f.id &&
                       (sort.dir === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
                   </span>
@@ -433,7 +680,7 @@ const DataTableView: React.FC<{
             </tr>
           </thead>
           <tbody className="divide-y divide-line/70">
-            {displayedRows.map((row) => (
+            {pageRows.map((row) => (
               <tr key={row.id} className="group hover:bg-panel-2/40">
                 {fields.map((f) => {
                   const val = row[f.id];
@@ -468,17 +715,18 @@ const DataTableView: React.FC<{
                             onChange={(e) => actions.onUpdateRecord(coll.id, row.id, { [f.id]: e.target.checked })}
                             className="h-4 w-4 accent-emerald-600"
                           />
+                        ) : isNumericFieldType(f.type) ? (
+                          <NumericCellInput
+                            value={val}
+                            onCommit={(num) => actions.onUpdateRecord(coll.id, row.id, { [f.id]: num })}
+                          />
                         ) : (
                           <input
-                            type={isNumericFieldType(f.type) ? 'number' : f.type === 'date' ? 'date' : 'text'}
+                            type={f.type === 'date' ? 'date' : 'text'}
                             value={val ?? ''}
-                            onChange={(e) =>
-                              actions.onUpdateRecord(coll.id, row.id, {
-                                [f.id]: isNumericFieldType(f.type) ? Number(e.target.value) : e.target.value,
-                              })
-                            }
+                            onChange={(e) => actions.onUpdateRecord(coll.id, row.id, { [f.id]: e.target.value })}
                             className={`w-full rounded bg-transparent px-1.5 py-0.5 text-xs text-ink hover:bg-panel-2 focus:bg-panel focus:outline-none focus:ring-1 focus:ring-accent ${
-                              f.type === 'text' ? 'min-w-[160px]' : 'min-w-[76px]'
+                              f.type === 'text' ? 'min-w-[160px]' : 'min-w-[96px]'
                             }`}
                           />
                         )
@@ -504,7 +752,7 @@ const DataTableView: React.FC<{
                 )}
               </tr>
             ))}
-            {!displayedRows.length && (
+            {!pageRows.length && (
               <tr>
                 <td colSpan={fields.length + (canEdit ? 1 : 0)} className="py-8 text-center text-muted">
                   暂无匹配记录
@@ -512,20 +760,72 @@ const DataTableView: React.FC<{
               </tr>
             )}
           </tbody>
+          {summaryByField.size > 0 && (
+            <tfoot>
+              <tr className="border-t-2 border-line bg-panel-2/40 text-[11px] font-semibold text-ink">
+                {fields.map((f, idx) => {
+                  const stat = summaryByField.get(f.id);
+                  return (
+                    <td key={f.id} className={`px-3 py-2 ${stat ? 'font-mono' : ''}`}>
+                      {idx === 0 && !stat ? (
+                        <span className="text-muted">汇总 ({displayedRows.length} 条)</span>
+                      ) : stat ? (
+                        <span className="inline-flex items-center gap-1">
+                          <span className="font-sans text-[10px] font-normal text-faint">{stat.label}</span>
+                          <span>{stat.formatted}</span>
+                        </span>
+                      ) : null}
+                    </td>
+                  );
+                })}
+                {canEdit && <td />}
+              </tr>
+            </tfoot>
+          )}
         </table>
       </div>
+
+      {totalPages > 1 && (
+        <div className="mt-3 flex items-center justify-between border-t border-line/70 pt-3 text-xs text-muted">
+          <span>
+            第 <span className="font-mono font-semibold text-ink">{safePage}</span> / {totalPages} 页 · 共{' '}
+            <span className="font-mono font-semibold text-ink">{displayedRows.length}</span> 条
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2 py-1 text-[11px] hover:text-ink disabled:opacity-35"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" /> 上一页
+            </button>
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="inline-flex items-center gap-1 rounded-md border border-line bg-panel px-2 py-1 text-[11px] hover:text-ink disabled:opacity-35"
+            >
+              下一页 <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </CardShell>
   );
 };
 
-/* ---- Kanban Board ---- */
+/* ---- Kanban Board (with HTML5 Drag-and-Drop + WIP Limit) ---- */
 const KanbanView: React.FC<{
   spec: MorphAppSpec;
   node: KanbanNode;
   actions: SurfaceActions;
-}> = ({ spec, node, actions }) => {
+  meta?: BlockControlsMeta;
+}> = ({ spec, node, actions, meta }) => {
   const coll = spec.collections.find((c) => c.id === node.collectionId);
   const vars = useMemo(() => buildVarsMap(spec), [spec]);
+  const [dragCardId, setDragCardId] = useState<string | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<string | null>(null);
 
   if (!coll) return null;
   let records = resolveCollectionRecords(spec, coll, vars).filter((r) => matchesViewFilter(r, spec.filter, coll.id));
@@ -537,6 +837,7 @@ const KanbanView: React.FC<{
   }
 
   const colKeys = node.columns.map((c) => c.key);
+  const canDrag = node.editable !== false && !coll.dynamic;
   const moveCard = (recordId: string, currentKey: string, delta: number) => {
     const idx = colKeys.indexOf(currentKey);
     const targetIdx = idx + delta;
@@ -544,24 +845,92 @@ const KanbanView: React.FC<{
     actions.onUpdateRecord(coll.id, recordId, { [node.groupField]: colKeys[targetIdx] });
   };
 
+  const gridColsClass =
+    node.columns.length <= 2
+      ? 'grid-cols-1 md:grid-cols-2'
+      : node.columns.length === 3
+        ? 'grid-cols-1 md:grid-cols-3'
+        : 'grid-cols-1 md:grid-cols-2 xl:grid-cols-4';
+
   return (
-    <CardShell title={node.title ?? `${coll.name} 看板`} subtitle={node.subtitle}>
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+    <CardShell
+      title={node.title ?? `${coll.name} 看板`}
+      subtitle={node.subtitle ?? (canDrag ? '支持直接拖拽卡片跨列流转，或点击卡片下方箭头切换状态' : undefined)}
+      meta={meta}
+      right={<ViewSwitcher active="kanban" nodeId={node.id} onSwitch={actions.onSwitchCollectionView} />}
+    >
+      <div className={`grid gap-4 ${gridColsClass}`}>
         {node.columns.map((col, colIdx) => {
           const cards = records.filter((r) => String(r[node.groupField] ?? '') === col.key);
+          const overWip = col.wipLimit !== undefined && cards.length > col.wipLimit;
+          const isDropTarget = dragOverCol === col.key;
+
           return (
-            <div key={col.key} className="flex flex-col rounded-xl border border-line bg-panel-2/40 p-3">
-              <div className="mb-3 flex items-center justify-between">
+            <div
+              key={col.key}
+              onDragOver={(e) => {
+                if (!canDrag) return;
+                e.preventDefault();
+                setDragOverCol(col.key);
+              }}
+              onDragLeave={() => setDragOverCol((prev) => (prev === col.key ? null : prev))}
+              onDrop={(e) => {
+                if (!canDrag) return;
+                e.preventDefault();
+                const droppedId = e.dataTransfer.getData('text/plain') || dragCardId;
+                setDragOverCol(null);
+                setDragCardId(null);
+                if (droppedId) {
+                  actions.onUpdateRecord(coll.id, droppedId, { [node.groupField]: col.key });
+                }
+              }}
+              className={`flex flex-col rounded-xl border p-3 transition-colors ${
+                isDropTarget
+                  ? 'border-accent bg-accent/5 ring-2 ring-accent/30'
+                  : overWip
+                    ? 'border-rose-500/40 bg-rose-500/5'
+                    : 'border-line bg-panel-2/40'
+              }`}
+            >
+              <div className="mb-3 flex items-center justify-between gap-2">
                 <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${TONE_BADGE[col.tone ?? 'neutral']}`}>
                   {col.label}
                 </span>
-                <span className="font-mono text-xs text-muted">{cards.length}</span>
+                <span
+                  className={`inline-flex items-center gap-1 font-mono text-xs ${
+                    overWip ? 'font-bold text-rose-600 dark:text-rose-400' : 'text-muted'
+                  }`}
+                  title={overWip ? `超出在制品上限 (${col.wipLimit})` : undefined}
+                >
+                  {overWip && <AlertTriangle className="h-3 w-3" />}
+                  {cards.length}
+                  {col.wipLimit !== undefined ? ` / ${col.wipLimit}` : ''}
+                </span>
               </div>
               <div className="space-y-2.5">
                 {cards.map((card) => (
-                  <div key={card.id} className="rounded-lg border border-line bg-panel p-3 shadow-card">
-                    <div className="text-xs font-semibold text-ink">
-                      {String(card[node.titleField ?? coll.fields[0].id] ?? card.id)}
+                  <div
+                    key={card.id}
+                    draggable={canDrag}
+                    onDragStart={(e) => {
+                      if (!canDrag) return;
+                      setDragCardId(card.id);
+                      e.dataTransfer.setData('text/plain', card.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragEnd={() => {
+                      setDragCardId(null);
+                      setDragOverCol(null);
+                    }}
+                    className={`rounded-lg border border-line bg-panel p-3 shadow-card transition-all ${
+                      canDrag ? 'cursor-grab active:cursor-grabbing hover:border-accent/50' : ''
+                    } ${dragCardId === card.id ? 'opacity-50' : ''}`}
+                  >
+                    <div className="flex items-start gap-1.5">
+                      {canDrag && <GripVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-faint" />}
+                      <div className="min-w-0 flex-1 text-xs font-semibold text-ink">
+                        {String(card[node.titleField ?? coll.fields[0].id] ?? card.id)}
+                      </div>
                     </div>
                     {node.descriptionField && card[node.descriptionField] && (
                       <p className="mt-1 text-[11px] text-muted">{String(card[node.descriptionField])}</p>
@@ -573,6 +942,11 @@ const KanbanView: React.FC<{
                             {String(card[node.priorityField])}
                           </span>
                         )}
+                        {node.ownerField && card[node.ownerField] && (
+                          <span className="rounded border border-line bg-panel px-1.5 py-0.5 text-[10px] text-muted">
+                            @{String(card[node.ownerField])}
+                          </span>
+                        )}
                         {node.pointsField && card[node.pointsField] !== undefined && (
                           <span className="rounded bg-accent/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-accent">
                             {String(card[node.pointsField])}
@@ -582,7 +956,7 @@ const KanbanView: React.FC<{
                           <span className="font-mono text-[10px] text-faint">{String(card[node.dateField])}</span>
                         )}
                       </div>
-                      {node.editable !== false && !coll.dynamic && (
+                      {canDrag && (
                         <div className="flex items-center gap-1">
                           <button
                             type="button"
@@ -609,7 +983,7 @@ const KanbanView: React.FC<{
                 ))}
                 {!cards.length && (
                   <div className="rounded-lg border border-dashed border-line py-5 text-center text-[11px] text-faint">
-                    暂无卡片
+                    {canDrag ? '拖拽卡片到此处' : '暂无卡片'}
                   </div>
                 )}
               </div>
@@ -621,80 +995,166 @@ const KanbanView: React.FC<{
   );
 };
 
-/* ---- Card Grid ---- */
+/* ---- Card Grid (full schema support) ---- */
 const CardGridView: React.FC<{
   spec: MorphAppSpec;
   node: CardGridNode;
   actions: SurfaceActions;
-}> = ({ spec, node, actions }) => {
+  meta?: BlockControlsMeta;
+}> = ({ spec, node, actions, meta }) => {
   const coll = spec.collections.find((c) => c.id === node.collectionId);
   const vars = useMemo(() => buildVarsMap(spec), [spec]);
   if (!coll) return null;
   const records = resolveCollectionRecords(spec, coll, vars).filter((r) => matchesViewFilter(r, spec.filter, coll.id));
 
   return (
-    <CardShell title={node.title ?? `${coll.name} 卡片视图`} subtitle={node.subtitle}>
+    <CardShell
+      title={node.title ?? `${coll.name} 卡片视图`}
+      subtitle={node.subtitle}
+      meta={meta}
+      right={<ViewSwitcher active="card-grid" nodeId={node.id} onSwitch={actions.onSwitchCollectionView} />}
+    >
       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
-        {records.map((r) => (
-          <div key={r.id} className="flex flex-col justify-between rounded-xl border border-line bg-panel-2/30 p-4">
-            <div>
-              <div className="flex items-start justify-between gap-2">
-                <h4 className="text-sm font-semibold text-ink">{String(r[node.titleField] ?? r.id)}</h4>
-                {node.badgeField && r[node.badgeField] && (
-                  <span className="shrink-0 rounded-full border border-line bg-panel px-2 py-0.5 text-[11px] font-medium text-muted">
-                    {String(r[node.badgeField])}
-                  </span>
+        {records.map((r) => {
+          const progressVal = node.progressField ? Math.max(0, Math.min(100, toNumber(r[node.progressField]))) : null;
+          const rawTags = node.tagsField ? r[node.tagsField] : null;
+          const tags = Array.isArray(rawTags)
+            ? rawTags.map(String)
+            : typeof rawTags === 'string' && rawTags.trim()
+              ? rawTags.split(/[,，]/).map((t) => t.trim()).filter(Boolean)
+              : [];
+
+          return (
+            <div key={r.id} className="flex flex-col justify-between rounded-xl border border-line bg-panel-2/30 p-4">
+              <div>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h4 className="text-sm font-semibold text-ink">{String(r[node.titleField] ?? r.id)}</h4>
+                    {node.subtitleField && r[node.subtitleField] && (
+                      <div className="mt-0.5 text-[11px] text-faint">{String(r[node.subtitleField])}</div>
+                    )}
+                  </div>
+                  {node.badgeField && r[node.badgeField] && (
+                    <span className="shrink-0 rounded-full border border-line bg-panel px-2 py-0.5 text-[11px] font-medium text-muted">
+                      {String(r[node.badgeField])}
+                    </span>
+                  )}
+                </div>
+                {node.descriptionField && r[node.descriptionField] && (
+                  <p className="mt-1.5 text-xs text-muted">{String(r[node.descriptionField])}</p>
+                )}
+                {progressVal !== null && (
+                  <div className="mt-3 space-y-1">
+                    <div className="flex justify-between text-[10px] font-mono text-muted">
+                      <span>进度</span>
+                      <span>{progressVal}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-panel-2">
+                      <div className="h-full rounded-full bg-accent" style={{ width: `${progressVal}%` }} />
+                    </div>
+                  </div>
+                )}
+                {tags.length > 0 && (
+                  <div className="mt-2.5 flex flex-wrap gap-1">
+                    {tags.map((tag, i) => (
+                      <span key={`${tag}-${i}`} className="rounded bg-panel px-1.5 py-0.5 text-[10px] text-muted border border-line">
+                        {tag}
+                      </span>
+                    ))}
+                  </div>
                 )}
               </div>
-              {node.descriptionField && r[node.descriptionField] && (
-                <p className="mt-1.5 text-xs text-muted">{String(r[node.descriptionField])}</p>
-              )}
+              <div className="mt-4 flex items-center justify-between border-t border-line/70 pt-3">
+                {node.metricField ? (
+                  <div>
+                    {node.metricLabel && <div className="text-[10px] text-faint">{node.metricLabel}</div>}
+                    <div className="font-mono text-base font-bold text-accent">
+                      {formatCellValue(r[node.metricField], coll.fields.find((f) => f.id === node.metricField)?.type ?? 'number')}
+                    </div>
+                  </div>
+                ) : (
+                  <span />
+                )}
+                {node.actionField && node.actionOptions?.length && !coll.dynamic && (
+                  <select
+                    value={String(r[node.actionField] ?? '')}
+                    onChange={(e) => actions.onUpdateRecord(coll.id, r.id, { [node.actionField!]: e.target.value })}
+                    className="rounded-md border border-line bg-panel px-2 py-1 text-[11px] text-ink"
+                  >
+                    {node.actionOptions.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
             </div>
-            <div className="mt-4 flex items-center justify-between border-t border-line/70 pt-3">
-              {node.metricField ? (
-                <div className="font-mono text-base font-bold text-accent">
-                  {formatCellValue(r[node.metricField], coll.fields.find((f) => f.id === node.metricField)?.type ?? 'number')}
-                </div>
-              ) : (
-                <span />
-              )}
-              {node.actionField && node.actionOptions?.length && !coll.dynamic && (
-                <select
-                  value={String(r[node.actionField] ?? '')}
-                  onChange={(e) => actions.onUpdateRecord(coll.id, r.id, { [node.actionField!]: e.target.value })}
-                  className="rounded-md border border-line bg-panel px-2 py-1 text-[11px] text-ink"
-                >
-                  {node.actionOptions.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
     </CardShell>
   );
 };
 
-/* ---- Chart ---- */
-const ChartBlockView: React.FC<{ spec: MorphAppSpec; node: ChartNode }> = ({ spec, node }) => {
+/* ---- Chart (with inline 1-click chart type switcher) ---- */
+const CHART_SWITCH_OPTIONS: Array<{ type: ChartType; label: string; icon: React.ReactNode }> = [
+  { type: 'bar', label: '柱状', icon: <BarChart3 className="h-3 w-3" /> },
+  { type: 'horizontal-bar', label: '横向', icon: <BarChart3 className="h-3 w-3 rotate-90" /> },
+  { type: 'line', label: '折线', icon: <LineChart className="h-3 w-3" /> },
+  { type: 'donut', label: '环形', icon: <PieChart className="h-3 w-3" /> },
+];
+
+const ChartBlockView: React.FC<{
+  spec: MorphAppSpec;
+  node: ChartNode;
+  actions: SurfaceActions;
+  meta?: BlockControlsMeta;
+}> = ({ spec, node, actions, meta }) => {
   const data = useMemo(() => evaluateChartData(spec, node), [spec, node]);
+  const isProjection = !node.collectionId && node.series.some((s) => s.source === 'projection');
+  const options = isProjection
+    ? CHART_SWITCH_OPTIONS.filter((o) => o.type === 'line' || o.type === 'bar')
+    : CHART_SWITCH_OPTIONS;
+
   return (
-    <CardShell title={node.title ?? '数据可视化图表'} subtitle={node.subtitle}>
-      <SvgChart chartType={node.chartType} data={data} height={node.height} />
+    <CardShell
+      title={node.title ?? '数据可视化图表'}
+      subtitle={node.subtitle}
+      meta={meta}
+      right={
+        actions.onChangeChartType ? (
+          <div className="inline-flex items-center rounded-lg border border-line bg-panel-2/60 p-0.5">
+            {options.map((opt) => (
+              <button
+                key={opt.type}
+                type="button"
+                onClick={() => opt.type !== node.chartType && actions.onChangeChartType!(node.id, opt.type)}
+                title={`切换为${opt.label}图`}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  node.chartType === opt.type ? 'bg-panel text-accent shadow-sm' : 'text-muted hover:text-ink'
+                }`}
+              >
+                {opt.icon}
+                <span className="hidden sm:inline">{opt.label}</span>
+              </button>
+            ))}
+          </div>
+        ) : undefined
+      }
+    >
+      <SvgChart chartType={node.chartType} data={data} height={node.height} stacked={node.stacked} />
     </CardShell>
   );
 };
 
-/* ---- Quick Add ---- */
+/* ---- Quick Add (synced with dynamic schema changes) ---- */
 const QuickAddView: React.FC<{
   spec: MorphAppSpec;
   node: QuickAddNode;
   onAddRecord: SurfaceActions['onAddRecord'];
-}> = ({ spec, node, onAddRecord }) => {
+  meta?: BlockControlsMeta;
+}> = ({ spec, node, onAddRecord, meta }) => {
   const coll = spec.collections.find((c) => c.id === node.collectionId);
   const fields = useMemo(() => {
     if (!coll) return [];
@@ -704,8 +1164,21 @@ const QuickAddView: React.FC<{
       .filter((f): f is FieldDef => Boolean(f && !f.computedFormula));
   }, [coll, node.fields]);
 
-  const initialDraft = () => Object.fromEntries(fields.map((f) => [f.id, defaultFieldValue(f)]));
-  const [draft, setDraft] = useState<Record<string, any>>(initialDraft);
+  const fieldSignature = `${spec.id}:${coll?.id ?? ''}:${fields.map((f) => f.id).join(',')}`;
+  const [draft, setDraft] = useState<Record<string, any>>(() =>
+    Object.fromEntries(fields.map((f) => [f.id, defaultFieldValue(f)])),
+  );
+
+  useEffect(() => {
+    setDraft((prev) => {
+      const next: Record<string, any> = {};
+      for (const f of fields) {
+        next[f.id] = Object.prototype.hasOwnProperty.call(prev, f.id) ? prev[f.id] : defaultFieldValue(f);
+      }
+      return next;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fieldSignature]);
 
   if (!coll || coll.dynamic || !fields.length) return null;
 
@@ -714,11 +1187,11 @@ const QuickAddView: React.FC<{
     const firstText = fields.find((f) => f.type === 'text');
     if (firstText && !String(draft[firstText.id] ?? '').trim()) return;
     onAddRecord(coll.id, draft);
-    setDraft(initialDraft());
+    setDraft(Object.fromEntries(fields.map((f) => [f.id, defaultFieldValue(f)])));
   };
 
   return (
-    <CardShell title={node.title ?? `快速新增 · ${coll.name}`} subtitle={node.subtitle}>
+    <CardShell title={node.title ?? `快速新增 · ${coll.name}`} subtitle={node.subtitle} meta={meta}>
       <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {fields.map((f) => (
           <div key={f.id} className="flex flex-col gap-1">
@@ -753,7 +1226,7 @@ const QuickAddView: React.FC<{
                 onChange={(e) =>
                   setDraft((prev) => ({
                     ...prev,
-                    [f.id]: isNumericFieldType(f.type) ? (e.target.value === '' ? 0 : toNumber(e.target.value)) : e.target.value,
+                    [f.id]: isNumericFieldType(f.type) ? (e.target.value === '' ? '' : toNumber(e.target.value)) : e.target.value,
                   }))
                 }
                 className="rounded-lg border border-line bg-panel-2/50 px-2.5 py-1.5 text-xs text-ink placeholder:text-faint focus:border-accent focus:outline-none"
@@ -775,46 +1248,83 @@ const QuickAddView: React.FC<{
 };
 
 /* ---- Callout ---- */
-const CalloutView: React.FC<{ spec: MorphAppSpec; node: CalloutNode }> = ({ spec, node }) => {
+const CalloutView: React.FC<{ spec: MorphAppSpec; node: CalloutNode; meta?: BlockControlsMeta }> = ({ spec, node, meta }) => {
   const env = useMemo(() => buildFormulaEnv(spec), [spec]);
   const text = evaluateTemplate(node.body, env);
   const tone = node.tone ?? 'info';
   return (
-    <div className={`animate-fade-up flex items-start gap-3 rounded-xl border p-4 text-xs leading-relaxed ${TONE_BADGE[tone]}`}>
-      <Info className="mt-0.5 h-4 w-4 shrink-0" />
-      <div>
-        {node.title && <div className="mb-0.5 font-semibold">{node.title}</div>}
-        <div>{text}</div>
+    <div className={`group/block animate-fade-up flex items-start justify-between gap-3 rounded-xl border p-4 text-xs leading-relaxed ${TONE_BADGE[tone]}`}>
+      <div className="flex items-start gap-3">
+        <Info className="mt-0.5 h-4 w-4 shrink-0" />
+        <div>
+          {node.title && <div className="mb-0.5 font-semibold">{node.title}</div>}
+          <div>{text}</div>
+        </div>
       </div>
+      <BlockToolbar meta={meta} />
     </div>
   );
 };
 
 export const A2UiSurface: React.FC<A2UiSurfaceProps> = ({ spec, actions }) => {
-  const renderNode = (node: SurfaceNode) => {
+  const renderNode = (node: SurfaceNode, index: number) => {
+    const meta: BlockControlsMeta = {
+      nodeId: node.id,
+      index,
+      total: spec.surface.length,
+      actions,
+    };
     switch (node.type) {
       case 'kpi-row':
-        return <KpiRowView key={node.id} spec={spec} node={node} />;
+        return <KpiRowView key={node.id} spec={spec} node={node} meta={meta} />;
       case 'controls':
-        return <ControlsView key={node.id} spec={spec} node={node} onUpdateVariable={actions.onUpdateVariable} />;
+        return <ControlsView key={node.id} spec={spec} node={node} onUpdateVariable={actions.onUpdateVariable} meta={meta} />;
+      case 'progress-list':
+        return <ProgressListView key={node.id} spec={spec} node={node} meta={meta} />;
       case 'decision-matrix':
-        return <DecisionMatrixView key={node.id} spec={spec} node={node} />;
+        return <DecisionMatrixView key={node.id} spec={spec} node={node} meta={meta} />;
       case 'data-table':
-        return <DataTableView key={node.id} spec={spec} node={node} actions={actions} />;
+        return <DataTableView key={node.id} spec={spec} node={node} actions={actions} meta={meta} />;
       case 'kanban':
-        return <KanbanView key={node.id} spec={spec} node={node} actions={actions} />;
+        return <KanbanView key={node.id} spec={spec} node={node} actions={actions} meta={meta} />;
       case 'card-grid':
-        return <CardGridView key={node.id} spec={spec} node={node} actions={actions} />;
+        return <CardGridView key={node.id} spec={spec} node={node} actions={actions} meta={meta} />;
       case 'chart':
-        return <ChartBlockView key={node.id} spec={spec} node={node} />;
+        return <ChartBlockView key={node.id} spec={spec} node={node} actions={actions} meta={meta} />;
       case 'quick-add':
-        return <QuickAddView key={node.id} spec={spec} node={node} onAddRecord={actions.onAddRecord} />;
+        return <QuickAddView key={node.id} spec={spec} node={node} onAddRecord={actions.onAddRecord} meta={meta} />;
       case 'callout':
-        return <CalloutView key={node.id} spec={spec} node={node} />;
+        return <CalloutView key={node.id} spec={spec} node={node} meta={meta} />;
       default:
         return null;
     }
   };
 
-  return <div className="space-y-5">{spec.surface.map(renderNode)}</div>;
+  return (
+    <div className="space-y-5">
+      {spec.filter && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/35 bg-accent/10 px-4 py-2.5 text-xs">
+          <div className="flex items-center gap-2 font-medium text-accent">
+            <Filter className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              当前全局筛选：
+              <span className="font-mono font-semibold">
+                {spec.filter.label ?? `${spec.filter.field} ${spec.filter.operator} ${String(spec.filter.value)}`}
+              </span>
+            </span>
+          </div>
+          {actions.onClearFilter && (
+            <button
+              type="button"
+              onClick={actions.onClearFilter}
+              className="inline-flex items-center gap-1 rounded-md border border-accent/30 bg-panel px-2.5 py-1 text-[11px] font-semibold text-accent hover:bg-accent hover:text-accent-ink transition-colors"
+            >
+              <X className="h-3 w-3" /> 清除筛选
+            </button>
+          )}
+        </div>
+      )}
+      {spec.surface.map(renderNode)}
+    </div>
+  );
 };
