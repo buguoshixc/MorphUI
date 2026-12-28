@@ -15,6 +15,8 @@ import {
   DecisionMatrixNode,
   HighlightRule,
   MorphAppSpec,
+  ProgressListNode,
+  Tone,
   ViewFilterDef,
   isNumericFieldType,
 } from './a2ui';
@@ -22,6 +24,8 @@ import {
   CollectionLike,
   FormulaEnv,
   evaluateFormula,
+  formatCellValue,
+  formatValue,
   toNumber,
   toNumberOrNull,
 } from './formula';
@@ -112,13 +116,22 @@ export function resolveCollectionRecords(
 
   return baseRecords.map((row) => {
     const next: Record<string, any> = { ...row };
-    for (const f of computedFields) {
-      if (!f.computedFormula) continue;
-      next[f.id] = evaluateFormula(f.computedFormula, {
-        vars: vMap,
-        row: next,
-        collections: collectionsMap,
-      });
+    // Multi-pass evaluation (up to 3 passes) so computed fields can reference other computed fields regardless of declaration order.
+    for (let pass = 0; pass < 3; pass++) {
+      let changed = false;
+      for (const f of computedFields) {
+        if (!f.computedFormula) continue;
+        const val = evaluateFormula(f.computedFormula, {
+          vars: vMap,
+          row: next,
+          collections: collectionsMap,
+        });
+        if (next[f.id] !== val) {
+          next[f.id] = val;
+          changed = true;
+        }
+      }
+      if (!changed) break;
     }
     return next;
   });
@@ -200,6 +213,7 @@ export interface RankedMatrixRow {
     rawValue: number;
     normalizedWeight: number;
     contribution: number;
+    direction: 'higher' | 'lower';
   }>;
 }
 
@@ -217,20 +231,29 @@ export function evaluateDecisionMatrix(
   const weights = node.criteria.map((c) => Math.max(0, toNumber(vars[c.weightVarId])));
   const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
 
-  // Determine per-criterion max for gentle normalization if scores exceed 100
-  const maxByField = new Map<string, number>();
+  // Determine per-criterion bounds for normalization (higher-is-better and lower-is-better)
+  const boundsByField = new Map<string, { min: number; max: number; scale: number }>();
   for (const c of node.criteria) {
     const vals = records.map((r) => toNumber(r[c.field]));
-    const maxVal = Math.max(...vals, 10);
-    maxByField.set(c.field, maxVal > 100 ? maxVal : maxVal <= 10 ? 10 : 100);
+    const minVal = vals.length ? Math.min(...vals) : 0;
+    const maxVal = vals.length ? Math.max(...vals) : 10;
+    const scale = maxVal > 100 ? maxVal : maxVal <= 10 ? 10 : 100;
+    boundsByField.set(c.field, { min: minVal, max: maxVal, scale });
   }
 
   const scored: RankedMatrixRow[] = records.map((record) => {
     let total = 0;
     const breakdown = node.criteria.map((c, idx) => {
       const rawValue = toNumber(record[c.field]);
-      const scale = maxByField.get(c.field) ?? 100;
-      const pctScore = Math.max(0, Math.min(100, (rawValue / scale) * 100));
+      const direction: 'higher' | 'lower' = c.direction === 'lower' ? 'lower' : 'higher';
+      const bounds = boundsByField.get(c.field) ?? { min: 0, max: 100, scale: 100 };
+      let pctScore: number;
+      if (direction === 'lower') {
+        const span = bounds.max - bounds.min;
+        pctScore = span <= 0 ? 100 : Math.max(0, Math.min(100, ((bounds.max - rawValue) / span) * 100));
+      } else {
+        pctScore = Math.max(0, Math.min(100, (rawValue / bounds.scale) * 100));
+      }
       const normalizedWeight = weights[idx] / totalWeight;
       const contribution = pctScore * normalizedWeight;
       total += contribution;
@@ -240,6 +263,7 @@ export function evaluateDecisionMatrix(
         rawValue,
         normalizedWeight,
         contribution: Math.round(contribution * 10) / 10,
+        direction,
       };
     });
     return {
@@ -256,6 +280,67 @@ export function evaluateDecisionMatrix(
     row.rank = idx + 1;
   });
   return scored;
+}
+
+export interface EvaluatedProgressItem {
+  id: string;
+  label: string;
+  current: number;
+  target: number;
+  percent: number;
+  unit?: string;
+  subtitle?: string;
+  tone: Tone;
+}
+
+export function evaluateProgressList(spec: MorphAppSpec, node: ProgressListNode): EvaluatedProgressItem[] {
+  const env = buildFormulaEnv(spec);
+  if (node.items?.length) {
+    return node.items.map((item, idx) => {
+      const current = toNumber(evaluateFormula(item.currentFormula, env));
+      const target = Math.max(0.0001, toNumber(evaluateFormula(item.targetFormula, env)));
+      const percent = Math.max(0, Math.min(100, Math.round((current / target) * 1000) / 10));
+      const tone: Tone = item.tone ?? (percent >= 100 ? 'success' : percent >= 60 ? 'accent' : percent >= 30 ? 'warning' : 'danger');
+      return {
+        id: item.id ?? `prog_${idx + 1}`,
+        label: item.label,
+        current,
+        target,
+        percent,
+        unit: item.unit,
+        subtitle: item.subtitle,
+        tone,
+      };
+    });
+  }
+
+  if (!node.collectionId || !node.labelField || !node.valueField) return [];
+  const coll = spec.collections.find((c) => c.id === node.collectionId);
+  if (!coll) return [];
+  const vars = buildVarsMap(spec);
+  const records = resolveCollectionRecords(spec, coll, vars).filter((r) =>
+    matchesViewFilter(r, spec.filter, coll.id),
+  );
+  const fallbackTarget = node.targetVarId
+    ? toNumber(vars[node.targetVarId])
+    : node.targetValue ?? Math.max(...records.map((r) => toNumber(r[node.valueField!])), 100);
+
+  return records.map((r, idx) => {
+    const current = toNumber(r[node.valueField!]);
+    const targetRaw = node.targetField ? toNumber(r[node.targetField]) : fallbackTarget;
+    const target = Math.max(0.0001, targetRaw > 0 ? targetRaw : 100);
+    const percent = Math.max(0, Math.min(100, Math.round((current / target) * 1000) / 10));
+    const tone: Tone = percent >= 100 ? 'success' : percent >= 60 ? 'accent' : percent >= 30 ? 'warning' : 'danger';
+    return {
+      id: String(r.id ?? `prog_${idx + 1}`),
+      label: String(r[node.labelField!] ?? r.id ?? `项目 ${idx + 1}`),
+      current,
+      target,
+      percent,
+      unit: node.unit,
+      tone,
+    };
+  });
 }
 
 export interface EvaluatedChartData {
@@ -339,6 +424,7 @@ export function evaluateChartData(spec: MorphAppSpec, node: ChartNode): Evaluate
 export function summarizeAppStateForAgent(spec: MorphAppSpec): Record<string, any> {
   const env = buildFormulaEnv(spec);
   const kpis: Array<{ label: string; value: any; formula: string }> = [];
+  const progressLists: Array<{ title: string; items: EvaluatedProgressItem[] }> = [];
   for (const node of spec.surface) {
     if (node.type === 'kpi-row') {
       for (const item of node.items) {
@@ -348,6 +434,11 @@ export function summarizeAppStateForAgent(spec: MorphAppSpec): Record<string, an
           value: evaluateFormula(item.formula, env),
         });
       }
+    } else if (node.type === 'progress-list') {
+      progressLists.push({
+        title: node.title ?? node.id,
+        items: evaluateProgressList(spec, node),
+      });
     }
   }
   return {
@@ -355,8 +446,11 @@ export function summarizeAppStateForAgent(spec: MorphAppSpec): Record<string, an
     version: spec.version,
     title: spec.title,
     domain: spec.domain,
+    themeAccent: spec.themeAccent,
     variables: Object.fromEntries(spec.variables.map((v) => [v.id, { label: v.label, value: v.value, unit: v.unit }])),
     kpis,
+    ...(progressLists.length ? { progressLists } : {}),
+    highlightCount: spec.highlights.length,
     highlights: spec.highlights,
     filter: spec.filter ?? null,
     collections: spec.collections.map((c) => {
@@ -371,6 +465,75 @@ export function summarizeAppStateForAgent(spec: MorphAppSpec): Record<string, an
     }),
     surfaceBlocks: spec.surface.map((n) => ({ id: n.id, type: n.type, title: n.title })),
   };
+}
+
+export function generateMarkdownReport(spec: MorphAppSpec): string {
+  const env = buildFormulaEnv(spec);
+  const vars = buildVarsMap(spec);
+  const lines: string[] = [];
+  lines.push(`# ${spec.title}`);
+  if (spec.subtitle) lines.push('', `> ${spec.subtitle}`);
+  lines.push('', `- **版本**: A2UI v${spec.version} | **领域**: ${spec.domain} | **更新时间**: ${spec.updatedAt}`);
+  if (spec.filter) {
+    lines.push(`- **当前筛选**: ${spec.filter.label ?? `${spec.filter.field} ${spec.filter.operator} ${String(spec.filter.value)}`}`);
+  }
+
+  // KPIs
+  const kpiNodes = spec.surface.filter((n) => n.type === 'kpi-row');
+  if (kpiNodes.length) {
+    lines.push('', '## 核心指标');
+    for (const node of kpiNodes) {
+      if (node.type !== 'kpi-row') continue;
+      for (const item of node.items) {
+        const val = evaluateFormula(item.formula, env);
+        lines.push(`- **${item.label}**: ${formatValue(val, item.format, item.unit)}`);
+      }
+    }
+  }
+
+  // Variables
+  if (spec.variables.length) {
+    lines.push('', '## 交互参数');
+    for (const v of spec.variables) {
+      lines.push(`- **${v.label}** (\`${v.id}\`): ${String(v.value)}${v.unit ? ` ${v.unit}` : ''}`);
+    }
+  }
+
+  // Decision matrices
+  for (const node of spec.surface) {
+    if (node.type === 'decision-matrix') {
+      const ranked = evaluateDecisionMatrix(spec, node);
+      lines.push('', `## ${node.title ?? '加权决策排名'}`);
+      for (const row of ranked) {
+        lines.push(`${row.rank}. **${row.label}** — ${row.weightedScore.toFixed(1)} / 100`);
+      }
+    } else if (node.type === 'progress-list') {
+      const items = evaluateProgressList(spec, node);
+      lines.push('', `## ${node.title ?? '进度追踪'}`);
+      for (const item of items) {
+        lines.push(`- **${item.label}**: ${item.current} / ${item.target}${item.unit ? ` ${item.unit}` : ''} (${item.percent}%)`);
+      }
+    }
+  }
+
+  // Collections as Markdown tables
+  for (const coll of spec.collections) {
+    const records = resolveCollectionRecords(spec, coll, vars).filter((r) => matchesViewFilter(r, spec.filter, coll.id));
+    lines.push('', `## ${coll.name} (${records.length} 条)`);
+    if (!records.length) {
+      lines.push('_暂无记录_');
+      continue;
+    }
+    const headers = coll.fields.map((f) => f.label.replace(/\|/g, '\\|'));
+    lines.push(`| ${headers.join(' | ')} |`);
+    lines.push(`| ${headers.map(() => '---').join(' | ')} |`);
+    for (const rec of records) {
+      const cells = coll.fields.map((f) => formatCellValue(rec[f.id], f.type).replace(/\|/g, '\\|').replace(/\n/g, ' '));
+      lines.push(`| ${cells.join(' | ')} |`);
+    }
+  }
+
+  return lines.join('\n');
 }
 
 export function findPrimaryNumericField(coll: CollectionDef): string | undefined {

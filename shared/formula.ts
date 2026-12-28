@@ -427,8 +427,8 @@ function compareValues(a: FormulaValue, b: FormulaValue): number {
 /* Evaluator                                                           */
 /* ------------------------------------------------------------------ */
 
-const COLLECTION_FUNCTIONS = new Set(['SUM', 'AVG', 'MIN', 'MAX', 'COUNT', 'COUNT_WHERE']);
-const MATH_FUNCTIONS = new Set(['ROUND', 'ABS', 'POW', 'CLAMP', 'PMT']);
+const COLLECTION_FUNCTIONS = new Set(['SUM', 'AVG', 'MIN', 'MAX', 'MEDIAN', 'COUNT', 'COUNT_WHERE', 'SUM_WHERE', 'AVG_WHERE']);
+const MATH_FUNCTIONS = new Set(['ROUND', 'ABS', 'POW', 'CLAMP', 'PMT', 'FLOOR', 'CEIL', 'SQRT', 'MIN_VAL', 'MAX_VAL', 'COALESCE', 'CONCAT']);
 const SAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 
 function ownValue(target: Record<string, unknown> | undefined, key: string): unknown {
@@ -513,6 +513,25 @@ function evalCall(node: Extract<FormulaNode, { type: 'Call' }>, env: FormulaEnv,
       const target = evalNode(args[2], env, depth);
       return collectionValues(coll, field, env, depth).filter((v) => valuesEqual(v, target)).length;
     }
+    if (name === 'SUM_WHERE' || name === 'AVG_WHERE') {
+      if (args.length !== 4) throw new FormulaError(`${name} expects 4 arguments`);
+      const coll = resolveCollection(args[0], env);
+      const targetField = resolveFieldName(args[1]);
+      const condField = resolveFieldName(args[2]);
+      const expected = evalNode(args[3], env, depth);
+      const targetVals = collectionValues(coll, targetField, env, depth);
+      const condVals = collectionValues(coll, condField, env, depth);
+      const matched: number[] = [];
+      for (let i = 0; i < targetVals.length; i++) {
+        if (valuesEqual(condVals[i] ?? null, expected)) {
+          const n = toNumberOrNull(targetVals[i]);
+          if (n !== null) matched.push(n);
+        }
+      }
+      if (!matched.length) return 0;
+      const sum = matched.reduce((a, b) => a + b, 0);
+      return name === 'SUM_WHERE' ? sum : sum / matched.length;
+    }
     if (args.length !== 2) throw new FormulaError(`${name} expects 2 arguments`);
     const coll = resolveCollection(args[0], env);
     const field = resolveFieldName(args[1]);
@@ -525,6 +544,12 @@ function evalCall(node: Extract<FormulaNode, { type: 'Call' }>, env: FormulaEnv,
     if (name === 'SUM') return values.reduce((a, b) => a + b, 0);
     if (name === 'AVG') return values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
     if (name === 'MIN') return values.length ? Math.min(...values) : 0;
+    if (name === 'MEDIAN') {
+      if (!values.length) return 0;
+      const sorted = [...values].sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+    }
     return values.length ? Math.max(...values) : 0;
   }
 
@@ -540,6 +565,36 @@ function evalCall(node: Extract<FormulaNode, { type: 'Call' }>, env: FormulaEnv,
     if (name === 'ABS') {
       if (evaluated.length !== 1) throw new FormulaError('ABS expects 1 argument');
       return Math.abs(toNumber(evaluated[0]));
+    }
+    if (name === 'FLOOR') {
+      if (evaluated.length !== 1) throw new FormulaError('FLOOR expects 1 argument');
+      return Math.floor(toNumber(evaluated[0]));
+    }
+    if (name === 'CEIL') {
+      if (evaluated.length !== 1) throw new FormulaError('CEIL expects 1 argument');
+      return Math.ceil(toNumber(evaluated[0]));
+    }
+    if (name === 'SQRT') {
+      if (evaluated.length !== 1) throw new FormulaError('SQRT expects 1 argument');
+      const n = toNumber(evaluated[0]);
+      return n < 0 ? 0 : Math.sqrt(n);
+    }
+    if (name === 'MIN_VAL') {
+      if (!evaluated.length) throw new FormulaError('MIN_VAL expects at least 1 argument');
+      return Math.min(...evaluated.map((v) => toNumber(v)));
+    }
+    if (name === 'MAX_VAL') {
+      if (!evaluated.length) throw new FormulaError('MAX_VAL expects at least 1 argument');
+      return Math.max(...evaluated.map((v) => toNumber(v)));
+    }
+    if (name === 'COALESCE') {
+      for (const v of evaluated) {
+        if (v !== null && v !== undefined && v !== '') return v;
+      }
+      return '';
+    }
+    if (name === 'CONCAT') {
+      return evaluated.map((v) => toStringValue(v)).join('');
     }
     if (name === 'POW') {
       if (evaluated.length !== 2) throw new FormulaError('POW expects 2 arguments');
@@ -787,4 +842,24 @@ export function niceMax(value: number, ticks = 4): { max: number; step: number }
   const step = nice * magnitude;
   const max = Math.ceil(value / step - 1e-9) * step;
   return { max, step };
+}
+
+/** Nice axis bounds supporting negative, mixed, and positive data ranges. */
+export function niceAxisRange(minVal: number, maxVal: number, ticks = 4): { min: number; max: number; step: number } {
+  const safeMin = Number.isFinite(minVal) ? Math.min(0, minVal) : 0;
+  const safeMax = Number.isFinite(maxVal) ? Math.max(0, maxVal) : 0;
+  const span = safeMax - safeMin;
+  if (span <= 0) return { min: 0, max: 1, step: 0.25 };
+  const rough = span / Math.max(1, ticks);
+  const magnitude = 10 ** Math.floor(Math.log10(rough));
+  const residual = rough / magnitude;
+  const nice = residual <= 1 ? 1 : residual <= 2 ? 2 : residual <= 2.5 ? 2.5 : residual <= 5 ? 5 : 10;
+  const step = nice * magnitude;
+  const min = Math.floor(safeMin / step + 1e-9) * step;
+  const max = Math.ceil(safeMax / step - 1e-9) * step;
+  return {
+    min: Object.is(min, -0) ? 0 : min,
+    max: Object.is(max, -0) ? 0 : max,
+    step,
+  };
 }

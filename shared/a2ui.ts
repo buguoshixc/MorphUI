@@ -100,6 +100,7 @@ export interface MatrixCriterion {
   field: string;
   label?: string;
   weightVarId: string;
+  direction?: 'higher' | 'lower';
 }
 
 export interface KpiRowNode {
@@ -243,6 +244,31 @@ export interface CalloutNode {
   tone?: Tone;
 }
 
+export interface ProgressListItem {
+  id?: string;
+  label: string;
+  currentFormula: string;
+  targetFormula: string;
+  unit?: string;
+  subtitle?: string;
+  tone?: Tone;
+}
+
+export interface ProgressListNode {
+  id: string;
+  type: 'progress-list';
+  title?: string;
+  subtitle?: string;
+  collectionId?: string;
+  labelField?: string;
+  valueField?: string;
+  targetField?: string;
+  targetVarId?: string;
+  targetValue?: number;
+  unit?: string;
+  items?: ProgressListItem[];
+}
+
 export type SurfaceNode =
   | KpiRowNode
   | ControlsNode
@@ -252,7 +278,8 @@ export type SurfaceNode =
   | CardGridNode
   | ChartNode
   | QuickAddNode
-  | CalloutNode;
+  | CalloutNode
+  | ProgressListNode;
 
 export type SurfaceNodeType = SurfaceNode['type'];
 
@@ -266,6 +293,7 @@ export const SURFACE_NODE_TYPES: SurfaceNodeType[] = [
   'chart',
   'quick-add',
   'callout',
+  'progress-list',
 ];
 
 export interface MorphAppSpec {
@@ -808,7 +836,8 @@ function normalizeNode(raw: unknown, ctx: ValidationContext): SurfaceNode | null
         ensureWeightVariable(ctx, weightVarId, asString(c.label, fieldDef.label, 80) + '权重');
         usedCriterionFields.add(fieldId);
         const label = asOptionalString(c.label, 80) ?? fieldDef.label;
-        criteria.push({ field: fieldId, label, weightVarId });
+        const direction = c.direction === 'lower' ? 'lower' : c.direction === 'higher' ? 'higher' : undefined;
+        criteria.push({ field: fieldId, label, weightVarId, ...(direction ? { direction } : {}) });
       });
       if (!criteria.length) return null;
       let labelField = asString(raw.labelField, '', 80);
@@ -1090,6 +1119,61 @@ function normalizeNode(raw: unknown, ctx: ValidationContext): SurfaceNode | null
       if (!body) return null;
       const tone = pickTone(raw.tone, 'info');
       return { ...common, type: 'callout', body, tone } as CalloutNode;
+    }
+    case 'progress-list': {
+      const items: ProgressListItem[] = [];
+      if (Array.isArray(raw.items)) {
+        const usedItemIds = new Set<string>();
+        raw.items.slice(0, 16).forEach((item, idx) => {
+          if (!isRecord(item)) return;
+          const label = asString(item.label, `目标 ${idx + 1}`, 100);
+          const currentFormula = asString(item.currentFormula, '', 600);
+          const targetFormula = asString(item.targetFormula, '100', 600);
+          if (!currentFormula) return;
+          const out: ProgressListItem = { label, currentFormula, targetFormula };
+          const itemId = asOptionalString(item.id, 64);
+          if (itemId) out.id = uniqueIdentifier(asIdentifier(itemId, `prog_${idx + 1}`, false), usedItemIds);
+          const unit = asOptionalString(item.unit, 20);
+          if (unit) out.unit = unit;
+          const sub = asOptionalString(item.subtitle, 200);
+          if (sub) out.subtitle = sub;
+          if (TONES.includes(item.tone as Tone)) out.tone = item.tone as Tone;
+          items.push(out);
+        });
+      }
+      if (items.length) {
+        return { ...common, type: 'progress-list', items } as ProgressListNode;
+      }
+
+      const collectionId = asString(raw.collectionId, '', 80);
+      const coll = ctx.collectionMap.get(collectionId);
+      const fieldMap = ctx.fieldMaps.get(collectionId);
+      if (!coll || !fieldMap) return null;
+
+      let labelField = asString(raw.labelField, '', 80);
+      if (!fieldMap.has(labelField)) {
+        labelField = coll.fields.find((f) => f.type === 'text')?.id ?? coll.fields[0]?.id ?? '';
+      }
+      let valueField = asString(raw.valueField, '', 80);
+      if (!fieldMap.has(valueField) || !isNumericFieldType(fieldMap.get(valueField)!.type)) {
+        valueField = coll.fields.find((f) => isNumericFieldType(f.type))?.id ?? '';
+      }
+      if (!labelField || !valueField) return null;
+
+      const node: ProgressListNode = { ...common, type: 'progress-list', collectionId, labelField, valueField };
+      const targetField = asString(raw.targetField, '', 80);
+      if (targetField && fieldMap.has(targetField) && isNumericFieldType(fieldMap.get(targetField)!.type)) {
+        node.targetField = targetField;
+      }
+      const targetVarId = asString(raw.targetVarId, '', 64);
+      if (targetVarId && ctx.variableMap.has(targetVarId)) {
+        node.targetVarId = targetVarId;
+      }
+      const targetValue = asFiniteNumber(raw.targetValue, 0);
+      if (targetValue > 0) node.targetValue = targetValue;
+      const unit = asOptionalString(raw.unit, 20);
+      if (unit) node.unit = unit;
+      return node;
     }
     default:
       return null;

@@ -120,6 +120,105 @@ export function parseSseBuffer(buffer: string): { events: AgUiEvent[]; rest: str
   return { events, rest };
 }
 
+export function computeSpecDiffPatches(prev: MorphAppSpec, next: MorphAppSpec): SurfacePatchOp[] {
+  const patches: SurfacePatchOp[] = [];
+
+  if (prev.title !== next.title) {
+    patches.push({ op: 'replace', path: '/title', summary: `标题变更为「${next.title}」`, value: next.title });
+  }
+  if (prev.themeAccent !== next.themeAccent) {
+    patches.push({ op: 'replace', path: '/themeAccent', summary: `主题色切换为 ${next.themeAccent}`, value: next.themeAccent });
+  }
+
+  const prevFilter = JSON.stringify(prev.filter ?? null);
+  const nextFilter = JSON.stringify(next.filter ?? null);
+  if (prevFilter !== nextFilter) {
+    if (!next.filter) {
+      patches.push({ op: 'remove', path: '/filter', summary: '清除全局视图筛选' });
+    } else {
+      patches.push({
+        op: prev.filter ? 'replace' : 'add',
+        path: '/filter',
+        summary: `设置全局筛选：${next.filter.label ?? `${next.filter.field} ${next.filter.operator} ${String(next.filter.value)}`}`,
+        value: next.filter,
+      });
+    }
+  }
+
+  const prevVarIds = new Set(prev.variables.map((v) => v.id));
+  const nextVarIds = new Set(next.variables.map((v) => v.id));
+  for (const v of next.variables) {
+    if (!prevVarIds.has(v.id)) {
+      patches.push({ op: 'add', path: `/variables/${v.id}`, summary: `新增交互变量「${v.label}」`, value: v });
+    }
+  }
+  for (const v of prev.variables) {
+    if (!nextVarIds.has(v.id)) {
+      patches.push({ op: 'remove', path: `/variables/${v.id}`, summary: `移除交互变量「${v.label}」` });
+    }
+  }
+
+  const prevCollMap = new Map(prev.collections.map((c) => [c.id, c]));
+  for (const coll of next.collections) {
+    const oldColl = prevCollMap.get(coll.id);
+    if (!oldColl) {
+      patches.push({ op: 'add', path: `/collections/${coll.id}`, summary: `新增数据集合「${coll.name}」` });
+      continue;
+    }
+    const oldFieldIds = new Set(oldColl.fields.map((f) => f.id));
+    const newFieldIds = new Set(coll.fields.map((f) => f.id));
+    for (const f of coll.fields) {
+      if (!oldFieldIds.has(f.id)) {
+        patches.push({ op: 'add', path: `/collections/${coll.id}/fields/${f.id}`, summary: `新增字段「${f.label}」`, value: f });
+      }
+    }
+    for (const f of oldColl.fields) {
+      if (!newFieldIds.has(f.id)) {
+        patches.push({ op: 'remove', path: `/collections/${coll.id}/fields/${f.id}`, summary: `移除字段「${f.label}」` });
+      }
+    }
+    if (oldColl.records.length !== coll.records.length) {
+      const delta = coll.records.length - oldColl.records.length;
+      patches.push({
+        op: 'replace',
+        path: `/collections/${coll.id}/records`,
+        summary: `集合「${coll.name}」记录数变更 (${delta > 0 ? `+${delta}` : delta}，当前 ${coll.records.length} 条)`,
+      });
+    }
+  }
+
+  const prevHlIds = new Set(prev.highlights.map((h) => h.id));
+  const nextHlIds = new Set(next.highlights.map((h) => h.id));
+  for (const h of next.highlights) {
+    if (!prevHlIds.has(h.id)) {
+      patches.push({ op: 'add', path: `/highlights/${h.id}`, summary: `新增高亮规则「${h.label ?? h.field}」`, value: h });
+    }
+  }
+  for (const h of prev.highlights) {
+    if (!nextHlIds.has(h.id)) {
+      patches.push({ op: 'remove', path: `/highlights/${h.id}`, summary: `移除高亮规则「${h.label ?? h.field}」` });
+    }
+  }
+
+  const prevNodeMap = new Map(prev.surface.map((n) => [n.id, n]));
+  const nextNodeMap = new Map(next.surface.map((n) => [n.id, n]));
+  for (const node of next.surface) {
+    const oldNode = prevNodeMap.get(node.id);
+    if (!oldNode) {
+      patches.push({ op: 'add', path: `/surface/${node.id}`, summary: `新增 ${node.type} 区块「${node.title ?? node.id}」` });
+    } else if (JSON.stringify(oldNode) !== JSON.stringify(node)) {
+      patches.push({ op: 'replace', path: `/surface/${node.id}`, summary: `更新 ${node.type} 区块「${node.title ?? node.id}」` });
+    }
+  }
+  for (const node of prev.surface) {
+    if (!nextNodeMap.has(node.id)) {
+      patches.push({ op: 'remove', path: `/surface/${node.id}`, summary: `移除 ${node.type} 区块「${node.title ?? node.id}」` });
+    }
+  }
+
+  return patches;
+}
+
 export function buildWebMcpContracts(spec: MorphAppSpec): WebMcpToolContract[] {
   const varIds = spec.variables.map((v) => v.id);
   const collIds = spec.collections.map((c) => c.id);
@@ -218,6 +317,72 @@ export function buildWebMcpContracts(spec: MorphAppSpec): WebMcpToolContract[] {
           },
         },
         required: ['recordId'],
+      },
+    },
+    {
+      name: 'morphui_filter_app',
+      title: '筛选与查询微应用记录',
+      description: `在「${spec.title}」上设置或清除全局视图筛选器，或只读查询匹配记录。`,
+      readOnlyHint: false,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['set', 'clear', 'query'],
+            description: 'set=应用全局筛选，clear=清除筛选，query=只读检索匹配记录',
+          },
+          collectionId: {
+            type: 'string',
+            ...(collIds.length ? { enum: collIds } : {}),
+          },
+          field: {
+            type: 'string',
+            description: '要筛选的字段 ID',
+          },
+          operator: {
+            type: 'string',
+            enum: ['>', '<', '>=', '<=', '==', '!=', 'contains'],
+            description: '比较运算符',
+          },
+          value: {
+            description: '比较目标值',
+          },
+        },
+        required: ['action'],
+      },
+    },
+    {
+      name: 'morphui_evaluate_formula',
+      title: '安全执行实时公式',
+      description: `在「${spec.title}」的实时状态上下文中执行安全公式（如 SUM / SUM_WHERE / AVG / MEDIAN / IF / PMT）。`,
+      readOnlyHint: true,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          formula: {
+            type: 'string',
+            description: 'MorphUI 安全公式表达式',
+          },
+        },
+        required: ['formula'],
+      },
+    },
+    {
+      name: 'morphui_undo_redo',
+      title: '时光机撤销/重做',
+      description: `在「${spec.title}」的不可变版本快照之间执行撤销（undo）或重做（redo）。`,
+      readOnlyHint: false,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          direction: {
+            type: 'string',
+            enum: ['undo', 'redo'],
+            description: 'undo=撤销至上一版本，redo=重做至下一版本',
+          },
+        },
+        required: ['direction'],
       },
     },
     {
