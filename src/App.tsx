@@ -4,25 +4,46 @@ import {
   Cpu,
   Database,
   Download,
+  FileText,
   FileUp,
   Layers,
   Loader2,
   Moon,
   Plus,
   Redo2,
+  Share2,
   Sparkles,
   Sun,
   Terminal,
   Trash2,
   Undo2,
+  UploadCloud,
   Wand2,
 } from 'lucide-react';
-import type { MorphAppSpec } from '@shared/a2ui';
-import { deepClone, isoNow, newSpecId, normalizeRecordForCollection, parseImportedSpec } from '@shared/a2ui';
+import type { ChartType, FilterOperator, MorphAppSpec, SurfaceNode } from '@shared/a2ui';
+import {
+  FILTER_OPERATORS,
+  deepClone,
+  isNumericFieldType,
+  isoNow,
+  newSpecId,
+  normalizeRecordForCollection,
+  parseImportedSpec,
+  validateAndNormalizeAppSpec,
+} from '@shared/a2ui';
 import type { AgUiEvent } from '@shared/agui';
 import { SAMPLE_SAAS_CSV, STARTER_SCENARIOS } from '@shared/compiler';
+import { toNumberOrNull, tryEvaluateFormula } from '@shared/formula';
 import type { LlmConfig } from '@shared/llmAdapter';
-import { summarizeAppStateForAgent } from '@shared/runtime';
+import {
+  buildFormulaEnv,
+  buildVarsMap,
+  generateMarkdownReport,
+  matchesViewFilter,
+  resolveCollectionRecords,
+  summarizeAppStateForAgent,
+} from '@shared/runtime';
+import { decodeSpecFromShareToken, encodeSpecToShareToken } from '@shared/shareCodec';
 import { A2UiSurface, SurfaceActions } from '@/components/A2UiSurface';
 import { HistorySnapshot, ProtocolInspector } from '@/components/ProtocolInspector';
 import { SettingsModal } from '@/components/SettingsModal';
@@ -82,10 +103,18 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [webMcpToolCount, setWebMcpToolCount] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
+  const [fileDragActive, setFileDragActive] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const morphInputRef = useRef<HTMLInputElement>(null);
+  const intentInputRef = useRef<HTMLTextAreaElement>(null);
   const activeSpecRef = useRef<MorphAppSpec | null>(null);
+  const snapshotsRef = useRef<HistorySnapshot[]>([]);
+  const snapshotIdxRef = useRef<number>(-1);
+
   activeSpecRef.current = activeSpec;
+  snapshotsRef.current = snapshots;
+  snapshotIdxRef.current = snapshotIdx;
 
   useEffect(() => {
     const root = document.documentElement;
@@ -145,15 +174,83 @@ export default function App() {
         setSnapshotIdx(0);
       } else {
         setSnapshots((prev) => {
-          const base = prev.slice(0, snapshotIdx + 1);
+          const base = prev.slice(0, snapshotIdxRef.current + 1);
           const next = [...base, snap].slice(-30);
           setSnapshotIdx(next.length - 1);
           return next;
         });
       }
     },
-    [snapshotIdx, upsertSavedApp],
+    [upsertSavedApp],
   );
+
+  // Hydrate shared micro-app from URL hash (`#morph=...`) on initial load
+  useEffect(() => {
+    const hash = window.location.hash;
+    if (!hash.startsWith('#morph=')) return;
+    const token = decodeURIComponent(hash.slice('#morph='.length));
+    if (!token) return;
+    void (async () => {
+      const decoded = await decodeSpecFromShareToken(token);
+      if (decoded) {
+        pushSnapshot(decoded, `从分享链接加载：${decoded.title}`, true);
+        showToast(`已从分享链接加载微应用「${decoded.title}」`);
+        try {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        } catch {
+          // ignore
+        }
+      }
+    })();
+  }, [pushSnapshot, showToast]);
+
+  const handleRestoreSnapshot = useCallback(
+    (idx: number) => {
+      const snap = snapshotsRef.current[idx];
+      if (!snap) return;
+      setSnapshotIdx(idx);
+      const restored = deepClone(snap.spec);
+      setActiveSpec(restored);
+      upsertSavedApp(restored);
+      showToast(`已回滚至 v${snap.version}`);
+    },
+    [upsertSavedApp, showToast],
+  );
+
+  // Global keyboard shortcuts: Ctrl/Cmd+Z (undo), Ctrl/Cmd+Shift+Z / Ctrl+Y (redo), Ctrl/Cmd+K (focus command bar)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const target = e.target as HTMLElement | null;
+      const isEditing =
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+      if (e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (activeSpecRef.current) morphInputRef.current?.focus();
+        else intentInputRef.current?.focus();
+        return;
+      }
+
+      if (isEditing || !activeSpecRef.current) return;
+
+      if (e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        if (snapshotIdxRef.current > 0) {
+          e.preventDefault();
+          handleRestoreSnapshot(snapshotIdxRef.current - 1);
+        }
+      } else if ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y') {
+        if (snapshotIdxRef.current < snapshotsRef.current.length - 1) {
+          e.preventDefault();
+          handleRestoreSnapshot(snapshotIdxRef.current + 1);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleRestoreSnapshot]);
 
   const mutateActiveSpec = useCallback(
     (mutator: (draft: MorphAppSpec) => void) => {
@@ -167,6 +264,20 @@ export default function App() {
       });
     },
     [upsertSavedApp],
+  );
+
+  const applyStructuralChange = useCallback(
+    (label: string, mutator: (draft: MorphAppSpec) => void) => {
+      const current = activeSpecRef.current;
+      if (!current) return;
+      const draft = deepClone(current);
+      mutator(draft);
+      draft.version = (current.version ?? 1) + 1;
+      draft.updatedAt = isoNow();
+      const normalized = validateAndNormalizeAppSpec(draft);
+      pushSnapshot(normalized, label, false);
+    },
+    [pushSnapshot],
   );
 
   const surfaceActions = useMemo<SurfaceActions>(
@@ -201,8 +312,102 @@ export default function App() {
           coll.records = coll.records.filter((r) => r.id !== recordId);
         });
       },
+      onClearFilter: () => {
+        applyStructuralChange('清除全局视图筛选', (draft) => {
+          delete draft.filter;
+        });
+      },
+      onMoveNode: (nodeId, direction) => {
+        applyStructuralChange(direction === 'up' ? '上移界面区块' : '下移界面区块', (draft) => {
+          const idx = draft.surface.findIndex((n) => n.id === nodeId);
+          if (idx < 0) return;
+          const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+          if (targetIdx < 0 || targetIdx >= draft.surface.length) return;
+          const [moved] = draft.surface.splice(idx, 1);
+          draft.surface.splice(targetIdx, 0, moved);
+        });
+      },
+      onRemoveNode: (nodeId) => {
+        applyStructuralChange('移除界面区块', (draft) => {
+          if (draft.surface.length <= 1) return;
+          draft.surface = draft.surface.filter((n) => n.id !== nodeId);
+        });
+      },
+      onChangeChartType: (nodeId, chartType: ChartType) => {
+        applyStructuralChange(`切换图表类型为 ${chartType}`, (draft) => {
+          const node = draft.surface.find((n) => n.id === nodeId);
+          if (node && node.type === 'chart') {
+            node.chartType = chartType;
+          }
+        });
+      },
+      onSwitchCollectionView: (nodeId, targetType) => {
+        applyStructuralChange(
+          `切换视图为 ${targetType === 'kanban' ? '看板' : targetType === 'card-grid' ? '卡片' : '数据表'}`,
+          (draft) => {
+            const idx = draft.surface.findIndex((n) => n.id === nodeId);
+            if (idx < 0) return;
+            const node = draft.surface[idx];
+            if (!('collectionId' in node) || !node.collectionId) return;
+            const coll = draft.collections.find((c) => c.id === node.collectionId);
+            if (!coll) return;
+
+            let replacement: SurfaceNode;
+            if (targetType === 'kanban') {
+              let statusField = coll.fields.find((f) => f.type === 'status') ?? coll.fields.find((f) => f.type === 'tag');
+              if (!statusField) {
+                statusField = { id: 'status', label: '状态', type: 'status', options: ['待处理', '进行中', '已完成'] };
+                coll.fields.push(statusField);
+                coll.records.forEach((r, i) => {
+                  r.status = statusField!.options![i % statusField!.options!.length];
+                });
+              }
+              const opts = statusField.options?.length ? statusField.options : ['待处理', '进行中', '已完成'];
+              replacement = {
+                id: node.id,
+                type: 'kanban',
+                title: `${coll.name} · 看板视图`,
+                collectionId: coll.id,
+                groupField: statusField.id,
+                columns: opts.map((k, i) => ({
+                  key: k,
+                  label: k,
+                  tone: (['neutral', 'info', 'success', 'warning'] as const)[i % 4],
+                })),
+                titleField: coll.fields.find((f) => f.type === 'text')?.id ?? coll.fields[0].id,
+                editable: !coll.dynamic,
+              };
+            } else if (targetType === 'card-grid') {
+              const titleField = coll.fields.find((f) => f.type === 'text')?.id ?? coll.fields[0].id;
+              const metricField = coll.fields.find((f) => isNumericFieldType(f.type))?.id;
+              const badgeField = coll.fields.find((f) => f.type === 'status' || f.type === 'tag')?.id;
+              replacement = {
+                id: node.id,
+                type: 'card-grid',
+                title: `${coll.name} · 卡片视图`,
+                collectionId: coll.id,
+                titleField,
+                ...(badgeField ? { badgeField, actionField: badgeField } : {}),
+                ...(metricField ? { metricField } : {}),
+              };
+            } else {
+              replacement = {
+                id: node.id,
+                type: 'data-table',
+                title: `${coll.name} · 明细数据表`,
+                collectionId: coll.id,
+                sortable: true,
+                filterable: true,
+                editable: !coll.dynamic,
+                exportable: true,
+              };
+            }
+            draft.surface.splice(idx, 1, replacement);
+          },
+        );
+      },
     }),
-    [mutateActiveSpec],
+    [mutateActiveSpec, applyStructuralChange],
   );
 
   const handleSynthesize = useCallback(
@@ -260,7 +465,7 @@ export default function App() {
     [llmConfig, pushSnapshot, showToast],
   );
 
-  // Sync W3C WebMCP tools into `document.modelContext` whenever an app is active
+  // Sync all 9 W3C WebMCP tools into `document.modelContext` whenever an app is active
   useEffect(() => {
     if (!activeSpec) return;
     const toolNames = [
@@ -269,6 +474,9 @@ export default function App() {
       'morphui_add_record',
       'morphui_update_record',
       'morphui_delete_record',
+      'morphui_filter_app',
+      'morphui_evaluate_formula',
+      'morphui_undo_redo',
       'morphui_morph_app',
     ];
 
@@ -303,10 +511,29 @@ export default function App() {
       execute: ({ variableId, value }) => {
         const cur = activeSpecRef.current;
         if (!cur) throw new Error('当前无激活微应用');
-        const exists = cur.variables.some((v) => v.id === variableId);
-        if (!exists) throw new Error(`未找到变量 "${variableId}"`);
-        surfaceActions.onUpdateVariable(variableId, value);
-        return { ok: true, variableId, value };
+        const target = cur.variables.find((v) => v.id === variableId);
+        if (!target) throw new Error(`未找到变量 "${variableId}"`);
+        let nextVal: number | boolean | string = value;
+        if (target.type === 'number') {
+          const parsed = toNumberOrNull(value);
+          if (parsed === null) throw new Error(`变量 "${variableId}" 需要数值类型`);
+          const lo = target.min ?? -Infinity;
+          const hi = target.max ?? Infinity;
+          nextVal = Math.min(Math.max(parsed, lo), hi);
+        } else if (target.type === 'boolean') {
+          nextVal = Boolean(value);
+        } else if (target.type === 'select') {
+          const s = String(value);
+          if (target.options?.length && !target.options.includes(s)) {
+            throw new Error(`变量 "${variableId}" 仅允许选项：${target.options.join(', ')}`);
+          }
+          nextVal = s;
+        } else {
+          nextVal = String(value ?? '');
+        }
+        const previousValue = target.value;
+        surfaceActions.onUpdateVariable(variableId, nextVal);
+        return { ok: true, variableId, previousValue, value: nextVal };
       },
     });
 
@@ -326,10 +553,17 @@ export default function App() {
       execute: ({ collectionId, record }) => {
         const cur = activeSpecRef.current;
         if (!cur) throw new Error('当前无激活微应用');
-        const target = collectionId ?? cur.collections.find((c) => !c.dynamic)?.id;
-        if (!target) throw new Error('当前应用无可写入的数据集合');
-        surfaceActions.onAddRecord(target, record ?? {});
-        return { ok: true, collectionId: target, added: record };
+        const targetColl = collectionId
+          ? cur.collections.find((c) => c.id === collectionId)
+          : cur.collections.find((c) => !c.dynamic);
+        if (!targetColl) throw new Error(`未找到可写入的数据集合 "${collectionId ?? ''}"`);
+        if (targetColl.dynamic) throw new Error(`数据集合 "${targetColl.id}" 为动态计算集合，不支持手动插入`);
+        if (!record || typeof record !== 'object' || Array.isArray(record)) {
+          throw new Error('record 必须为字段键值对对象');
+        }
+        const recordId = typeof record.id === 'string' && record.id.trim() ? record.id.trim() : newSpecId('row');
+        surfaceActions.onAddRecord(targetColl.id, { ...record, id: recordId });
+        return { ok: true, collectionId: targetColl.id, recordId, added: record };
       },
     });
 
@@ -350,10 +584,15 @@ export default function App() {
       execute: ({ collectionId, recordId, patch }) => {
         const cur = activeSpecRef.current;
         if (!cur) throw new Error('当前无激活微应用');
-        const target = collectionId ?? cur.collections.find((c) => !c.dynamic)?.id;
-        if (!target) throw new Error('无可更新的数据集合');
-        surfaceActions.onUpdateRecord(target, recordId, patch ?? {});
-        return { ok: true, collectionId: target, recordId, patch };
+        const targetColl = collectionId
+          ? cur.collections.find((c) => c.id === collectionId)
+          : cur.collections.find((c) => !c.dynamic);
+        if (!targetColl || targetColl.dynamic) throw new Error('未找到可更新的数据集合');
+        if (!targetColl.records.some((r) => r.id === recordId)) {
+          throw new Error(`集合 "${targetColl.id}" 中未找到记录 ID "${recordId}"`);
+        }
+        surfaceActions.onUpdateRecord(targetColl.id, recordId, patch ?? {});
+        return { ok: true, collectionId: targetColl.id, recordId, patch };
       },
     });
 
@@ -373,10 +612,116 @@ export default function App() {
       execute: ({ collectionId, recordId }) => {
         const cur = activeSpecRef.current;
         if (!cur) throw new Error('当前无激活微应用');
-        const target = collectionId ?? cur.collections.find((c) => !c.dynamic)?.id;
-        if (!target) throw new Error('无可删除的数据集合');
-        surfaceActions.onDeleteRecord(target, recordId);
-        return { ok: true, collectionId: target, deletedId: recordId };
+        const targetColl = collectionId
+          ? cur.collections.find((c) => c.id === collectionId)
+          : cur.collections.find((c) => !c.dynamic);
+        if (!targetColl || targetColl.dynamic) throw new Error('未找到可删除的数据集合');
+        if (!targetColl.records.some((r) => r.id === recordId)) {
+          throw new Error(`集合 "${targetColl.id}" 中未找到记录 ID "${recordId}"`);
+        }
+        surfaceActions.onDeleteRecord(targetColl.id, recordId);
+        return { ok: true, collectionId: targetColl.id, deletedId: recordId };
+      },
+    });
+
+    void registry.registerTool({
+      name: 'morphui_filter_app',
+      title: '筛选与查询微应用记录',
+      description: `在「${activeSpec.title}」上设置/清除全局筛选，或只读检索匹配记录`,
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['set', 'clear', 'query'] },
+          collectionId: { type: 'string', ...(collIds.length ? { enum: collIds } : {}) },
+          field: { type: 'string' },
+          operator: { type: 'string', enum: ['>', '<', '>=', '<=', '==', '!=', 'contains'] },
+          value: {},
+        },
+        required: ['action'],
+      },
+      execute: ({ action, collectionId, field, operator = '==', value }) => {
+        const cur = activeSpecRef.current;
+        if (!cur) throw new Error('当前无激活微应用');
+        if (action === 'clear') {
+          surfaceActions.onClearFilter?.();
+          return { ok: true, action: 'clear', filter: null };
+        }
+        const coll = collectionId ? cur.collections.find((c) => c.id === collectionId) : cur.collections[0];
+        if (!coll) throw new Error('未找到目标数据集合');
+        const fieldDef = coll.fields.find((f) => f.id === field);
+        if (!fieldDef) throw new Error(`集合 "${coll.id}" 中不存在字段 "${field}"`);
+        if (!FILTER_OPERATORS.includes(operator as FilterOperator)) {
+          throw new Error(`不支持的运算符 "${operator}"`);
+        }
+        const filterObj = {
+          collectionId: coll.id,
+          field: fieldDef.id,
+          operator: operator as FilterOperator,
+          value,
+          label: `${fieldDef.label} ${operator} ${String(value)}`,
+        };
+        const vars = buildVarsMap(cur);
+        const matched = resolveCollectionRecords(cur, coll, vars).filter((r) =>
+          matchesViewFilter(r, filterObj, coll.id),
+        );
+        if (action === 'query') {
+          return { ok: true, action: 'query', count: matched.length, records: matched };
+        }
+        if (action === 'set') {
+          applyStructuralChange(`WebMCP 筛选：${filterObj.label}`, (draft) => {
+            draft.filter = filterObj;
+          });
+          return { ok: true, action: 'set', filter: filterObj, matchedCount: matched.length };
+        }
+        throw new Error(`未知 action "${action}"，仅支持 set / clear / query`);
+      },
+    });
+
+    void registry.registerTool({
+      name: 'morphui_evaluate_formula',
+      title: '安全执行实时公式',
+      description: `在「${activeSpec.title}」的实时状态中安全求值（支持 SUM / SUM_WHERE / AVG / MEDIAN / IF / PMT）`,
+      annotations: { readOnlyHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: { formula: { type: 'string' } },
+        required: ['formula'],
+      },
+      execute: ({ formula }) => {
+        const cur = activeSpecRef.current;
+        if (!cur) throw new Error('当前无激活微应用');
+        if (!formula || typeof formula !== 'string') throw new Error('formula 必须为非空字符串');
+        const res = tryEvaluateFormula(formula, buildFormulaEnv(cur));
+        if (!res.ok) throw new Error(res.error);
+        return { ok: true, formula, value: res.value };
+      },
+    });
+
+    void registry.registerTool({
+      name: 'morphui_undo_redo',
+      title: '时光机撤销/重做',
+      description: `在「${activeSpec.title}」的版本快照之间回退或重做`,
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: { direction: { type: 'string', enum: ['undo', 'redo'] } },
+        required: ['direction'],
+      },
+      execute: ({ direction }) => {
+        if (direction === 'undo') {
+          if (snapshotIdxRef.current <= 0) throw new Error('已在最早版本，无法继续撤销');
+          const nextIdx = snapshotIdxRef.current - 1;
+          handleRestoreSnapshot(nextIdx);
+          return { ok: true, direction: 'undo', version: snapshotsRef.current[nextIdx]?.version };
+        }
+        if (direction === 'redo') {
+          if (snapshotIdxRef.current >= snapshotsRef.current.length - 1) throw new Error('已在最新版本，无法继续重做');
+          const nextIdx = snapshotIdxRef.current + 1;
+          handleRestoreSnapshot(nextIdx);
+          return { ok: true, direction: 'redo', version: snapshotsRef.current[nextIdx]?.version };
+        }
+        throw new Error('direction 必须为 undo 或 redo');
       },
     });
 
@@ -402,17 +747,7 @@ export default function App() {
         void registry.unregisterTool(name);
       }
     };
-  }, [activeSpec?.id, activeSpec?.version, registry, surfaceActions, handleMorph]);
-
-  const handleRestoreSnapshot = (idx: number) => {
-    const snap = snapshots[idx];
-    if (!snap) return;
-    setSnapshotIdx(idx);
-    const restored = deepClone(snap.spec);
-    setActiveSpec(restored);
-    upsertSavedApp(restored);
-    showToast(`已回滚至 v${snap.version}`);
-  };
+  }, [activeSpec?.id, activeSpec?.version, registry, surfaceActions, applyStructuralChange, handleMorph, handleRestoreSnapshot]);
 
   const handleExportSpec = () => {
     if (!activeSpec) return;
@@ -426,18 +761,66 @@ export default function App() {
     showToast('已导出可移植的 .morph.json 规格文件');
   };
 
+  const handleExportMarkdown = () => {
+    if (!activeSpec) return;
+    const md = generateMarkdownReport(activeSpec);
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeSpec.title || activeSpec.id}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('已导出 Markdown 分析报告 (.md)');
+  };
+
+  const handleCopyShareLink = async () => {
+    if (!activeSpec) return;
+    const token = await encodeSpecToShareToken(activeSpec);
+    const shareUrl = `${window.location.origin}${window.location.pathname}#morph=${encodeURIComponent(token)}`;
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      showToast('已复制可移植分享链接到剪贴板');
+    } catch {
+      window.location.hash = `morph=${encodeURIComponent(token)}`;
+      showToast('已将分享状态写入地址栏，直接复制网址即可分享');
+    }
+  };
+
+  const ingestFile = useCallback(
+    async (file: File) => {
+      const text = await file.text();
+      const lowerName = file.name.toLowerCase();
+      if (lowerName.endsWith('.morph.json')) {
+        const { spec, error } = parseImportedSpec(text);
+        if (error || !spec) {
+          showToast(error ?? '导入失败');
+          return;
+        }
+        pushSnapshot(spec, `导入：${spec.title}`, true);
+        showToast(`已导入微应用「${spec.title}」`);
+        return;
+      }
+      if (lowerName.endsWith('.json')) {
+        const imported = parseImportedSpec(text);
+        if (imported.spec) {
+          pushSnapshot(imported.spec, `导入：${imported.spec.title}`, true);
+          showToast(`已导入微应用「${imported.spec.title}」`);
+          return;
+        }
+      }
+      // Treat CSV / TSV / Markdown / JSON data arrays as instant raw data synthesis
+      const baseTitle = file.name.replace(/\.[^.]+$/, '');
+      await handleSynthesize(baseTitle, text);
+    },
+    [handleSynthesize, pushSnapshot, showToast],
+  );
+
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    const { spec, error } = parseImportedSpec(text);
     e.target.value = '';
-    if (error || !spec) {
-      showToast(error ?? '导入失败');
-      return;
-    }
-    pushSnapshot(spec, `导入：${spec.title}`, true);
-    showToast(`已导入微应用「${spec.title}」`);
+    if (!file) return;
+    await ingestFile(file);
   };
 
   const handleOpenSavedApp = (app: MorphAppSpec) => {
@@ -454,7 +837,47 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-canvas text-ink">
+    <div
+      className="relative flex h-screen flex-col overflow-hidden bg-canvas text-ink"
+      onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('Files')) {
+          e.preventDefault();
+          setFileDragActive(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setFileDragActive(false);
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer.files?.length) {
+          e.preventDefault();
+          setFileDragActive(false);
+          const file = e.dataTransfer.files[0];
+          if (file) void ingestFile(file);
+        }
+      }}
+    >
+      {/* File Drop Overlay */}
+      {fileDragActive && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-canvas/85 backdrop-blur-sm"
+          onDragOver={(e) => e.preventDefault()}
+          onDragLeave={() => setFileDragActive(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setFileDragActive(false);
+            const file = e.dataTransfer.files?.[0];
+            if (file) void ingestFile(file);
+          }}
+        >
+          <div className="flex flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-accent bg-panel px-12 py-10 text-center shadow-pop">
+            <UploadCloud className="h-10 w-10 text-accent" />
+            <div className="text-base font-bold text-ink">松开即可导入或即时瞬构</div>
+            <div className="text-xs text-muted">支持 .morph.json 规格文件，或任意 .csv / .tsv / .json / .md 表格数据</div>
+          </div>
+        </div>
+      )}
+
       {/* Top Studio Bar */}
       <header className="z-20 flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line bg-panel px-4">
         <div className="flex items-center gap-3 min-w-0">
@@ -482,7 +905,7 @@ export default function App() {
             <>
               <span className="hidden h-5 w-px bg-line sm:inline-block" />
               <div className="hidden items-center gap-2 sm:flex min-w-0">
-                <span className="truncate max-w-[200px] text-xs font-semibold text-ink">{activeSpec.title}</span>
+                <span className="truncate max-w-[180px] text-xs font-semibold text-ink">{activeSpec.title}</span>
                 <span className="rounded bg-panel-2 px-1.5 py-0.5 font-mono text-[10px] text-muted">
                   v{activeSpec.version}
                 </span>
@@ -498,7 +921,7 @@ export default function App() {
                 type="button"
                 disabled={snapshotIdx <= 0}
                 onClick={() => handleRestoreSnapshot(snapshotIdx - 1)}
-                title="撤销上一次重塑"
+                title="撤销上一次重塑 (Ctrl+Z)"
                 className="rounded-lg border border-line bg-panel p-1.5 text-muted hover:text-ink disabled:opacity-35"
               >
                 <Undo2 className="h-3.5 w-3.5" />
@@ -507,10 +930,26 @@ export default function App() {
                 type="button"
                 disabled={snapshotIdx >= snapshots.length - 1}
                 onClick={() => handleRestoreSnapshot(snapshotIdx + 1)}
-                title="重做"
+                title="重做 (Ctrl+Shift+Z)"
                 className="rounded-lg border border-line bg-panel p-1.5 text-muted hover:text-ink disabled:opacity-35"
               >
                 <Redo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyShareLink()}
+                title="复制可移植 URL 分享链接"
+                className="hidden items-center gap-1 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-muted hover:border-accent hover:text-accent lg:inline-flex"
+              >
+                <Share2 className="h-3.5 w-3.5" /> 分享
+              </button>
+              <button
+                type="button"
+                onClick={handleExportMarkdown}
+                title="导出 Markdown 分析报告 (.md)"
+                className="hidden items-center gap-1 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-muted hover:text-ink xl:inline-flex"
+              >
+                <FileText className="h-3.5 w-3.5" /> 报告
               </button>
               <button
                 type="button"
@@ -523,11 +962,17 @@ export default function App() {
             </>
           )}
 
-          <input ref={fileInputRef} type="file" accept=".json,.morph.json" onChange={handleImportFile} className="hidden" />
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,.morph.json,.csv,.tsv,.md,.txt"
+            onChange={handleImportFile}
+            className="hidden"
+          />
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            title="导入 .morph.json"
+            title="导入 .morph.json 或 CSV/TSV/JSON/Markdown 数据"
             className="hidden items-center gap-1 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-muted hover:text-ink md:inline-flex"
           >
             <FileUp className="h-3.5 w-3.5" /> 导入
@@ -601,17 +1046,17 @@ export default function App() {
                 <div className="space-y-3 text-center">
                   <div className="inline-flex items-center gap-2 rounded-full border border-accent/25 bg-accent/10 px-3 py-1 text-[11px] font-semibold text-accent">
                     <Sparkles className="h-3.5 w-3.5" />
-                    2028 下一代软件范式 · 可塑生成式微应用引擎
+                    2028 下一代软件范式 · 可塑生成式微应用引擎 v2.0
                   </div>
                   <h1 className="text-3xl font-extrabold tracking-tight text-ink sm:text-4xl">
-                    说清你的意图，或贴入原始数据
+                    说清你的意图，或拖入原始数据
                     <br />
                     <span className="text-accent">瞬间长出可交互、可重塑的专属微应用</span>
                   </h1>
                   <p className="mx-auto max-w-2xl text-sm text-muted">
                     告别僵化的聊天文字墙与笨重软件。MorphUI 基于 <span className="font-mono text-ink">A2UI</span>{' '}
                     声明式组件树、<span className="font-mono text-ink">AG-UI</span> 流式事件协议与{' '}
-                    <span className="font-mono text-ink">W3C WebMCP</span>，让每个临时任务都在秒级拥有实时滑块、公式 KPI、图表与看板，并原生暴露给浏览器智能体调用。
+                    <span className="font-mono text-ink">W3C WebMCP</span>，让每个临时任务都在秒级拥有实时滑块、公式 KPI、图表、拖拽看板与进度追踪，并原生暴露 9 个工具给浏览器智能体调用。
                   </p>
                 </div>
 
@@ -624,10 +1069,11 @@ export default function App() {
                   className="rounded-2xl border border-line bg-panel p-4 shadow-card"
                 >
                   <textarea
+                    ref={intentInputRef}
                     rows={3}
                     value={intentInput}
                     onChange={(e) => setIntentInput(e.target.value)}
-                    placeholder="例如：帮我做一个比较 4 个工作 Offer 的加权评分器，包含薪资、成长、WLB 权重滑块和排名图..."
+                    placeholder="例如：帮我做一个比较 4 个工作 Offer 的加权评分器，包含薪资、成长、WLB 权重滑块和排名图（支持 Ctrl+K 快速聚焦，或直接拖入 CSV/JSON 文件）..."
                     className="w-full resize-none bg-transparent text-sm text-ink placeholder:text-faint focus:outline-none"
                   />
 
@@ -654,18 +1100,27 @@ export default function App() {
                   )}
 
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                    <button
-                      type="button"
-                      onClick={() => setShowRawData((s) => !s)}
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                        showRawData
-                          ? 'border-accent bg-accent/10 text-accent'
-                          : 'border-line bg-panel-2/50 text-muted hover:text-ink'
-                      }`}
-                    >
-                      <Database className="h-3.5 w-3.5" />
-                      {showRawData ? '收起原始数据输入' : '粘贴 CSV / JSON / Markdown 数据'}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowRawData((s) => !s)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                          showRawData
+                            ? 'border-accent bg-accent/10 text-accent'
+                            : 'border-line bg-panel-2/50 text-muted hover:text-ink'
+                        }`}
+                      >
+                        <Database className="h-3.5 w-3.5" />
+                        {showRawData ? '收起原始数据输入' : '粘贴 CSV / JSON / Markdown 数据'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-panel-2/50 px-3 py-1.5 text-xs font-medium text-muted hover:text-ink"
+                      >
+                        <UploadCloud className="h-3.5 w-3.5" /> 上传 / 拖入文件
+                      </button>
+                    </div>
                     <button
                       type="submit"
                       disabled={busy || (!intentInput.trim() && !rawDataInput.trim())}
@@ -679,8 +1134,8 @@ export default function App() {
 
                 {/* Starter Scenarios */}
                 <div className="space-y-3">
-                  <div className="text-xs font-semibold uppercase tracking-wider text-muted">一键体验典型场景</div>
-                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-muted">一键体验精选场景 ({STARTER_SCENARIOS.length})</div>
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
                     {STARTER_SCENARIOS.map((sc) => (
                       <button
                         key={sc.id}
@@ -803,10 +1258,11 @@ export default function App() {
                   >
                     <Wand2 className="ml-1.5 h-4 w-4 shrink-0 text-accent" />
                     <input
+                      ref={morphInputRef}
                       type="text"
                       value={morphInput}
                       onChange={(e) => setMorphInput(e.target.value)}
-                      placeholder="自然语言原位重塑当前微应用（如：切换成看板视图、增加一列 备注、把超过 500 的标红、加一个环形图）..."
+                      placeholder="自然语言原位重塑（支持多指令组合：如“只看 进行中，并且换成蓝色主题”、“新增计算列 年费 = 月费 * 12”）[Ctrl+K]"
                       className="flex-1 bg-transparent text-xs text-ink placeholder:text-faint focus:outline-none sm:text-sm"
                     />
                     <button
@@ -834,6 +1290,10 @@ export default function App() {
           currentSnapshotIndex={snapshotIdx}
           onRestoreSnapshot={handleRestoreSnapshot}
           onExportSpec={handleExportSpec}
+          onApplySpec={(nextSpec, label) => {
+            pushSnapshot(nextSpec, label, false);
+            showToast('已应用修改后的 A2UI 规格');
+          }}
         />
       </div>
 

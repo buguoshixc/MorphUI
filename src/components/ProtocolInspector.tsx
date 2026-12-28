@@ -7,13 +7,16 @@ import {
   Copy,
   Download,
   History,
+  Pencil,
   Play,
   RotateCcw,
+  Sparkles,
   Terminal,
   Wrench,
   X,
 } from 'lucide-react';
 import type { MorphAppSpec } from '@shared/a2ui';
+import { validateAndNormalizeAppSpec } from '@shared/a2ui';
 import type { AgUiEvent } from '@shared/agui';
 import type { ModelContextTool, WebMcpInvocationRecord, WebMcpRegistry } from '@/webmcp/modelContext';
 
@@ -35,6 +38,7 @@ interface ProtocolInspectorProps {
   currentSnapshotIndex: number;
   onRestoreSnapshot: (index: number) => void;
   onExportSpec: () => void;
+  onApplySpec?: (nextSpec: MorphAppSpec, label: string) => void;
 }
 
 type TabKey = 'webmcp' | 'agui' | 'a2ui' | 'history';
@@ -75,6 +79,30 @@ function defaultArgsForTool(tool: ModelContextTool, spec: MorphAppSpec | null): 
       null,
       2,
     );
+  }
+  if (tool.name === 'morphui_filter_app') {
+    const coll = spec?.collections[0];
+    const statusField = coll?.fields.find((f) => f.type === 'status' || f.type === 'tag');
+    return JSON.stringify(
+      {
+        action: 'query',
+        collectionId: coll?.id ?? 'items',
+        field: statusField?.id ?? coll?.fields[0]?.id ?? 'status',
+        operator: '==',
+        value: statusField?.options?.[0] ?? '已完成',
+      },
+      null,
+      2,
+    );
+  }
+  if (tool.name === 'morphui_evaluate_formula') {
+    const coll = spec?.collections[0];
+    const numField = coll?.fields.find((f) => f.type === 'number' || f.type === 'currency' || f.type === 'percent');
+    const expr = coll && numField ? `ROUND(AVG(${coll.id}, ${numField.id}), 2)` : '1 + 1';
+    return JSON.stringify({ formula: expr }, null, 2);
+  }
+  if (tool.name === 'morphui_undo_redo') {
+    return JSON.stringify({ direction: 'undo' }, null, 2);
   }
   if (tool.name === 'morphui_morph_app') {
     return JSON.stringify({ instruction: '加一个柱状图' }, null, 2);
@@ -118,6 +146,7 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
   currentSnapshotIndex,
   onRestoreSnapshot,
   onExportSpec,
+  onApplySpec,
 }) => {
   const [tab, setTab] = useState<TabKey>('webmcp');
   const [tools, setTools] = useState<ModelContextTool[]>(() => registry.listTools());
@@ -127,6 +156,12 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
   const [lastResult, setLastResult] = useState<WebMcpInvocationRecord | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [demoRunning, setDemoRunning] = useState(false);
+
+  // Live A2UI JSON Editor state
+  const [editingA2ui, setEditingA2ui] = useState(false);
+  const [a2uiDraft, setA2uiDraft] = useState('');
+  const [a2uiError, setA2uiError] = useState<string | null>(null);
 
   useEffect(() => {
     const sync = () => {
@@ -151,6 +186,13 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
     }
   }, [selectedTool?.name, spec?.id]);
 
+  useEffect(() => {
+    if (!editingA2ui && spec) {
+      setA2uiDraft(JSON.stringify(spec, null, 2));
+      setA2uiError(null);
+    }
+  }, [spec, editingA2ui]);
+
   if (!open) return null;
 
   const handleRunTool = async () => {
@@ -167,6 +209,38 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
     setLastResult(rec);
   };
 
+  const handleRunAgentDemo = async () => {
+    if (!spec || demoRunning) return;
+    setDemoRunning(true);
+    try {
+      const r1 = await registry.invokeTool('morphui_get_app_state', {});
+      setLastResult(r1);
+      const coll = spec.collections[0];
+      const numField = coll?.fields.find((f) => f.type === 'number' || f.type === 'currency' || f.type === 'percent');
+      if (coll && numField) {
+        const r2 = await registry.invokeTool('morphui_evaluate_formula', {
+          formula: `ROUND(AVG(${coll.id}, ${numField.id}), 2)`,
+        });
+        setLastResult(r2);
+      }
+      const firstNumVar = spec.variables.find((v) => v.type === 'number');
+      if (firstNumVar) {
+        const curVal = Number(firstNumVar.value);
+        const step = firstNumVar.step ?? 5;
+        const max = firstNumVar.max ?? curVal + step * 2;
+        const min = firstNumVar.min ?? 0;
+        const nextVal = curVal + step <= max ? curVal + step : Math.max(min, curVal - step);
+        const r3 = await registry.invokeTool('morphui_set_variable', {
+          variableId: firstNumVar.id,
+          value: nextVal,
+        });
+        setLastResult(r3);
+      }
+    } finally {
+      setDemoRunning(false);
+    }
+  };
+
   const handleCopySchema = async () => {
     if (!spec) return;
     try {
@@ -178,6 +252,21 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
     }
   };
 
+  const handleApplyA2uiDraft = () => {
+    if (!onApplySpec || !spec) return;
+    setA2uiError(null);
+    try {
+      const parsed = JSON.parse(a2uiDraft);
+      const normalized = validateAndNormalizeAppSpec(parsed);
+      normalized.id = spec.id;
+      normalized.version = spec.version + 1;
+      onApplySpec(normalized, '直接编辑 A2UI JSON 规格');
+      setEditingA2ui(false);
+    } catch (err) {
+      setA2uiError(err instanceof Error ? err.message : 'JSON 解析失败');
+    }
+  };
+
   const tabs: Array<{ key: TabKey; label: string; icon: React.ReactNode; count?: number }> = [
     { key: 'webmcp', label: 'WebMCP', icon: <Wrench className="h-3.5 w-3.5 shrink-0" />, count: tools.length },
     { key: 'agui', label: 'AG-UI', icon: <Activity className="h-3.5 w-3.5 shrink-0" />, count: events.length },
@@ -186,7 +275,7 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
   ];
 
   return (
-    <aside className="flex h-full w-full flex-col border-l border-line bg-panel sm:w-[420px] shrink-0">
+    <aside className="flex h-full w-full flex-col border-l border-line bg-panel sm:w-[430px] shrink-0">
       <div className="flex items-center justify-between border-b border-line px-4 py-3">
         <div className="flex items-center gap-2">
           <Terminal className="h-4 w-4 text-accent" />
@@ -253,6 +342,16 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
               </div>
             ) : (
               <>
+                <button
+                  type="button"
+                  disabled={demoRunning}
+                  onClick={handleRunAgentDemo}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-3 py-2 text-xs font-semibold text-accent transition-colors hover:bg-accent hover:text-accent-ink disabled:opacity-50"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  一键演练多步 WebMCP 智能体调用（读取 → 公式 → 调参）
+                </button>
+
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-muted">
                     已挂载工具 ({tools.length})
@@ -286,6 +385,15 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
                         {selectedTool.annotations?.readOnlyHint ? 'readOnly' : 'mutating'}
                       </span>
                     </div>
+
+                    <details className="rounded-lg border border-line bg-panel px-2.5 py-1.5">
+                      <summary className="cursor-pointer text-[11px] font-medium text-muted hover:text-ink">
+                        查看工具输入 JSON Schema
+                      </summary>
+                      <pre className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-muted">
+                        {JSON.stringify(selectedTool.inputSchema, null, 2)}
+                      </pre>
+                    </details>
 
                     <div>
                       <div className="mb-1 flex items-center justify-between text-[11px] text-muted">
@@ -337,7 +445,7 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
                       最近调用轨迹 ({invocations.length})
                     </div>
                     <div className="space-y-1">
-                      {invocations.slice(0, 6).map((inv) => (
+                      {invocations.slice(0, 8).map((inv) => (
                         <div
                           key={inv.id}
                           className="flex items-center justify-between rounded-md border border-line/70 bg-panel-2/30 px-2.5 py-1.5 font-mono text-[10px]"
@@ -371,14 +479,19 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
                     className="rounded-lg border border-line bg-panel-2/30 p-2.5"
                   >
                     <summary className="flex cursor-pointer items-center justify-between gap-2 list-none">
-                      <span
-                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                          EVENT_COLORS[ev.type] ?? 'bg-panel-2 text-muted'
-                        }`}
-                      >
-                        {ev.type}
-                      </span>
-                      <span className="font-mono text-[10px] text-faint">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            EVENT_COLORS[ev.type] ?? 'bg-panel-2 text-muted'
+                          }`}
+                        >
+                          {ev.type}
+                        </span>
+                        {ev.type === 'UI_SURFACE_PATCH' && (
+                          <span className="truncate text-[10px] text-muted">{ev.patches.length} 项结构增量</span>
+                        )}
+                      </div>
+                      <span className="shrink-0 font-mono text-[10px] text-faint">
                         {new Date(ev.timestamp).toLocaleTimeString()}
                       </span>
                     </summary>
@@ -405,11 +518,28 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
               </div>
             ) : (
               <>
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-mono text-[11px] text-muted">
                     v{spec.version} · {spec.surface.length} 区块 · {spec.collections.length} 集合
                   </span>
                   <div className="flex items-center gap-1.5">
+                    {onApplySpec && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingA2ui((e) => !e);
+                          setA2uiDraft(JSON.stringify(spec, null, 2));
+                          setA2uiError(null);
+                        }}
+                        className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium ${
+                          editingA2ui
+                            ? 'border-accent bg-accent/10 text-accent'
+                            : 'border-line bg-panel text-muted hover:text-ink'
+                        }`}
+                      >
+                        <Pencil className="h-3 w-3" /> {editingA2ui ? '取消编辑' : '实时编辑'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleCopySchema}
@@ -427,9 +557,34 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
                     </button>
                   </div>
                 </div>
-                <pre className="max-h-[70vh] overflow-auto rounded-lg border border-line bg-panel-2/40 p-3 font-mono text-[10px] leading-relaxed text-ink">
-                  {JSON.stringify(spec, null, 2)}
-                </pre>
+
+                {editingA2ui ? (
+                  <div className="space-y-2">
+                    <textarea
+                      rows={24}
+                      value={a2uiDraft}
+                      onChange={(e) => setA2uiDraft(e.target.value)}
+                      spellCheck={false}
+                      className="w-full rounded-lg border border-accent/50 bg-panel p-2.5 font-mono text-[10px] leading-relaxed text-ink focus:border-accent focus:outline-none"
+                    />
+                    {a2uiError && (
+                      <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-600 dark:text-rose-300">
+                        {a2uiError}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleApplyA2uiDraft}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent px-3 py-2 text-xs font-semibold text-accent-ink hover:opacity-90"
+                    >
+                      校验并应用到画布（自动生成时光机快照）
+                    </button>
+                  </div>
+                ) : (
+                  <pre className="max-h-[70vh] overflow-auto rounded-lg border border-line bg-panel-2/40 p-3 font-mono text-[10px] leading-relaxed text-ink">
+                    {JSON.stringify(spec, null, 2)}
+                  </pre>
+                )}
               </>
             )}
           </div>
