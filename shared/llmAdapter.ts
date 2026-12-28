@@ -6,7 +6,7 @@
  */
 
 import { MorphAppSpec, isoNow, validateAndNormalizeAppSpec } from './a2ui';
-import type { SurfacePatchOp } from './agui';
+import { computeSpecDiffPatches, type SurfacePatchOp } from './agui';
 
 export interface LlmConfig {
   enabled: boolean;
@@ -34,9 +34,10 @@ Schema overview:
   "surface": [
     { "id": string, "type": "kpi-row", "title"?: string, "items": [{ "label": string, "formula": string, "format": "number"|"currency"|"percent"|"text", "unit"?: string, "tone"?: "accent"|"success"|"warning"|"danger"|"info"|"neutral" }] },
     { "id": string, "type": "controls", "title"?: string, "variableIds": string[], "columns"?: number },
-    { "id": string, "type": "decision-matrix", "title"?: string, "collectionId": string, "labelField": string, "criteria": [{ "field": string, "label": string, "weightVarId": string }] },
+    { "id": string, "type": "decision-matrix", "title"?: string, "collectionId": string, "labelField": string, "criteria": [{ "field": string, "label": string, "weightVarId": string, "direction"?: "higher"|"lower" }] },
     { "id": string, "type": "chart", "title"?: string, "chartType": "bar"|"horizontal-bar"|"line"|"donut", "collectionId": string, "categoryField": string, "series": [{ "id": string, "label": string, "source": "field", "field": string, "aggregate": "sum"|"avg"|"min"|"max"|"count" }] },
-    { "id": string, "type": "kanban", "title"?: string, "collectionId": string, "groupField": string, "columns": [{ "key": string, "label": string, "tone"?: string }] },
+    { "id": string, "type": "progress-list", "title"?: string, "collectionId"?: string, "labelField"?: string, "valueField"?: string, "targetField"?: string, "items"?: [{ "label": string, "currentFormula": string, "targetFormula": string, "unit"?: string }] },
+    { "id": string, "type": "kanban", "title"?: string, "collectionId": string, "groupField": string, "columns": [{ "key": string, "label": string, "tone"?: string, "wipLimit"?: number }] },
     { "id": string, "type": "card-grid", "title"?: string, "collectionId": string, "titleField": string, "badgeField"?: string, "metricField"?: string },
     { "id": string, "type": "data-table", "title"?: string, "collectionId": string, "sortable": true, "filterable": true, "editable": true, "exportable": true },
     { "id": string, "type": "quick-add", "title"?: string, "collectionId": string, "submitLabel"?: string },
@@ -45,11 +46,28 @@ Schema overview:
   "suggestedMorphs": string[]
 }
 
-Formula functions allowed: SUM(coll, field), AVG(coll, field), MIN(coll, field), MAX(coll, field), COUNT(coll), COUNT_WHERE(coll, field, value), ROUND(n, digits), ABS(n), POW(a, b), IF(cond, a, b), CLAMP(n, lo, hi). Use vars.<id> and row.<field>.
+Formula functions allowed: SUM(coll, field), AVG(coll, field), MIN(coll, field), MAX(coll, field), MEDIAN(coll, field), COUNT(coll), COUNT_WHERE(coll, field, value), SUM_WHERE(coll, targetField, condField, condValue), AVG_WHERE(coll, targetField, condField, condValue), ROUND(n, digits), FLOOR(n), CEIL(n), SQRT(n), ABS(n), POW(a, b), IF(cond, a, b), CLAMP(n, lo, hi), MIN_VAL(...), MAX_VAL(...), COALESCE(...), CONCAT(...), PMT(rate, nper, pv). Use vars.<id> and row.<field>.
 Match the user's language (Chinese or English). Provide realistic, rich sample records if no raw data is given.`;
 
+export function validateLlmBaseUrl(baseUrl: string): { ok: true; normalized: string } | { ok: false; error: string } {
+  const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return { ok: false, error: 'Base URL 不能为空' };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Base URL 格式无效，请填写以 http:// 或 https:// 开头的完整地址' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: `不支持的协议 "${parsed.protocol}"，仅允许 http:// 或 https://` };
+  }
+  return { ok: true, normalized: trimmed };
+}
+
 function normalizeBaseUrl(baseUrl: string): string {
-  return baseUrl.trim().replace(/\/+$/, '');
+  const checked = validateLlmBaseUrl(baseUrl);
+  if (!checked.ok) throw new Error(checked.error);
+  return checked.normalized;
 }
 
 function extractJsonObject(text: string): unknown {
@@ -156,13 +174,16 @@ export async function morphWithLlm(
   validated.updatedAt = isoNow();
   if (currentSpec.seed) validated.seed = currentSpec.seed;
 
-  const patches: SurfacePatchOp[] = [
-    {
-      op: 'replace',
-      path: '/surface',
-      summary: `模型 ${config.model} 完成原位重塑：${instruction}`,
-    },
-  ];
+  const computedPatches = computeSpecDiffPatches(currentSpec, validated);
+  const patches: SurfacePatchOp[] = computedPatches.length
+    ? computedPatches
+    : [
+        {
+          op: 'replace',
+          path: '/surface',
+          summary: `模型 ${config.model} 完成原位重塑：${instruction}`,
+        },
+      ];
 
   return {
     nextSpec: validated,

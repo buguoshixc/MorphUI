@@ -14,8 +14,10 @@ import {
   ComparisonOperator,
   FieldDef,
   FieldType,
+  FilterOperator,
   MorphAppSpec,
   SurfaceNode,
+  ThemeAccent,
   asIdentifier,
   deepClone,
   isNumericFieldType,
@@ -24,8 +26,8 @@ import {
   normalizeRecordForCollection,
   validateAndNormalizeAppSpec,
 } from './a2ui';
-import type { SurfacePatchOp } from './agui';
-import { toNumberOrNull } from './formula';
+import { computeSpecDiffPatches, type SurfacePatchOp } from './agui';
+import { parseFormula, toNumberOrNull } from './formula';
 
 /* ------------------------------------------------------------------ */
 /* Curated Starter Scenarios                                           */
@@ -78,6 +80,20 @@ export const STARTER_SCENARIOS: StarterScenario[] = [
     intent: '把这份团队 SaaS 工具采购报价 CSV 变成一个可对比、可筛选、可编辑的采购决策仪表盘',
     rawData: SAMPLE_SAAS_CSV,
   },
+  {
+    id: 'okr-tracker',
+    badge: 'OKR 目标进度',
+    title: '季度 OKR 与关键结果追踪',
+    description: '融合进度条列表、SUM_WHERE 达标统计、目标基线滑块与可视化图表，实时掌握核心里程碑。',
+    intent: '创建一个 Q1 产品研发 OKR 目标进度与关键结果追踪面板',
+  },
+  {
+    id: 'budget-ledger',
+    badge: '预算与成本台账',
+    title: '项目 / 活动预算与支出台账',
+    description: '预算上限滑块联动超支预警、已执行/待审批分类合计与环形占比分析，支持随手记一笔。',
+    intent: '创建一个团队产品发布会活动预算与支出明细台账',
+  },
 ];
 
 /* ------------------------------------------------------------------ */
@@ -115,7 +131,7 @@ function splitDelimitedLine(line: string, delimiter: string): string[] {
 }
 
 export function parseStructuredData(raw: string): ParsedTableData | null {
-  const text = raw.trim();
+  const text = raw.replace(/^\uFEFF/, '').trim();
   if (!text) return null;
 
   // 1. JSON array of objects
@@ -171,10 +187,18 @@ export function parseStructuredData(raw: string): ParsedTableData | null {
     }
   }
 
-  // 3. TSV or CSV
+  // 3. TSV or CSV (comma or semicolon)
   const tabCount = (lines[0].match(/\t/g) ?? []).length;
   const commaCount = (lines[0].match(/,/g) ?? []).length;
-  const delimiter = tabCount >= 1 && tabCount >= commaCount ? '\t' : commaCount >= 1 ? ',' : null;
+  const semiCount = (lines[0].match(/;/g) ?? []).length;
+  const delimiter =
+    tabCount >= 1 && tabCount >= commaCount && tabCount >= semiCount
+      ? '\t'
+      : commaCount >= 1
+        ? ','
+        : semiCount >= 1
+          ? ';'
+          : null;
   if (!delimiter) return null;
 
   const headers = splitDelimitedLine(lines[0], delimiter).filter(Boolean);
@@ -887,6 +911,209 @@ function buildMetricsSpec(intent: string): MorphAppSpec {
   });
 }
 
+function buildOkrSpec(intent: string): MorphAppSpec {
+  const title = intent.length <= 36 ? intent : '季度 OKR 与关键结果追踪';
+  return validateAndNormalizeAppSpec({
+    id: newSpecId('okr'),
+    version: 1,
+    title,
+    subtitle: '通过进度条列表、风险预警基线与实时完成率指标，联动追踪每个关键结果的达成进展',
+    domain: 'planning',
+    themeAccent: 'violet',
+    variables: [
+      { id: 'healthy_pct', label: '健康进度基线', type: 'number', value: 70, min: 30, max: 100, step: 5, unit: '%' },
+    ],
+    collections: [
+      {
+        id: 'key_results',
+        name: '关键结果 (KR)',
+        fields: [
+          { id: 'kr_name', label: '关键结果', type: 'text' },
+          { id: 'owner', label: '负责人', type: 'text' },
+          { id: 'current', label: '当前值', type: 'number' },
+          { id: 'target', label: '目标值', type: 'number' },
+          {
+            id: 'completion',
+            label: '达成率',
+            type: 'percent',
+            computedFormula: 'ROUND(CLAMP(row.current / IF(row.target > 0, row.target, 1) * 100, 0, 100), 1)',
+          },
+          { id: 'status', label: '状态', type: 'status', options: ['正常推进', '存在风险', '已达成'] },
+        ],
+        records: [
+          { id: 'kr_1', kr_name: 'KR1 · 核心微应用周活跃团队数', owner: '林致远', current: 86, target: 100, status: '正常推进' },
+          { id: 'kr_2', kr_name: 'KR2 · WebMCP 工具平均调用延迟达标率', owner: '苏晴', current: 98, target: 95, status: '已达成' },
+          { id: 'kr_3', kr_name: 'KR3 · 自然语言原位重塑一次成功率', owner: '陈默', current: 64, target: 90, status: '存在风险' },
+          { id: 'kr_4', kr_name: 'KR4 · 模板与场景库覆盖数', owner: '周岚', current: 18, target: 20, status: '正常推进' },
+        ],
+      },
+    ],
+    highlights: [
+      { id: 'hl_risk', collectionId: 'key_results', field: 'completion', operator: '<', varRef: 'healthy_pct', tone: 'danger', label: '低于健康进度基线' },
+      { id: 'hl_done', collectionId: 'key_results', field: 'completion', operator: '>=', value: 100, tone: 'success', label: '已达成目标' },
+    ],
+    surface: [
+      {
+        id: 'kpi_okr',
+        type: 'kpi-row',
+        items: [
+          { label: '关键结果总数', formula: 'COUNT(key_results)', format: 'number', unit: '项' },
+          { label: '平均达成率', formula: 'ROUND(AVG(key_results, completion), 1)', format: 'percent', tone: 'accent' },
+          { label: '达成率中位数', formula: 'ROUND(MEDIAN(key_results, completion), 1)', format: 'percent', tone: 'info' },
+          { label: '风险项数', formula: 'COUNT_WHERE(key_results, status, "存在风险")', format: 'number', unit: '项', tone: 'danger' },
+        ],
+      },
+      {
+        id: 'controls_okr',
+        type: 'controls',
+        title: 'OKR 预警基线',
+        variableIds: ['healthy_pct'],
+        columns: 1,
+      },
+      {
+        id: 'progress_okr',
+        type: 'progress-list',
+        title: '关键结果达成进度条',
+        subtitle: '修改下方明细表中的当前值或目标值，进度条实时联动更新',
+        collectionId: 'key_results',
+        labelField: 'kr_name',
+        valueField: 'current',
+        targetField: 'target',
+      },
+      {
+        id: 'table_okr',
+        type: 'data-table',
+        title: 'OKR 明细台账',
+        collectionId: 'key_results',
+        sortable: true,
+        filterable: true,
+        editable: true,
+        exportable: true,
+      },
+      {
+        id: 'quick_add_okr',
+        type: 'quick-add',
+        title: '新增关键结果',
+        collectionId: 'key_results',
+        submitLabel: '添加 KR',
+      },
+    ],
+    suggestedMorphs: [
+      '只看 状态=存在风险',
+      '切换成看板视图',
+      '加一个柱状图',
+      '按 达成率 降序',
+      '换成蓝色主题',
+    ],
+  });
+}
+
+function buildBudgetSpec(intent: string): MorphAppSpec {
+  const title = intent.length <= 36 ? intent : '项目与活动预算明细台账';
+  return validateAndNormalizeAppSpec({
+    id: newSpecId('budget'),
+    version: 1,
+    title,
+    subtitle: '实时监控预算上限、已支出与待审批金额，拖动总预算滑块即时联动剩余额度与超支高亮',
+    domain: 'finance',
+    themeAccent: 'amber',
+    variables: [
+      { id: 'total_budget', label: '总预算上限', type: 'number', value: 25000, min: 5000, max: 100000, step: 1000, unit: 'USD' },
+      { id: 'single_item_cap', label: '单项审批预警线', type: 'number', value: 5000, min: 500, max: 30000, step: 500, unit: 'USD' },
+    ],
+    collections: [
+      {
+        id: 'expenses',
+        name: '预算与支出项',
+        fields: [
+          { id: 'item', label: '费用项目', type: 'text' },
+          { id: 'category', label: '类别', type: 'tag', options: ['场地与设备', '推广投放', '研发工具', '差旅物料'] },
+          { id: 'planned', label: '预算金额', type: 'currency' },
+          { id: 'actual', label: '实际支出', type: 'currency' },
+          { id: 'variance', label: '结余/超支', type: 'currency', computedFormula: 'row.planned - row.actual' },
+          { id: 'status', label: '审批状态', type: 'status', options: ['已支付', '待审批', '计划中'] },
+        ],
+        records: [
+          { id: 'b_1', item: '主会场租赁与音视频搭建', category: '场地与设备', planned: 8000, actual: 8600, status: '已支付' },
+          { id: 'b_2', item: '技术社区与内容推广', category: '推广投放', planned: 6000, actual: 4800, status: '已支付' },
+          { id: 'b_3', item: '演示环境云算力与 API 配额', category: '研发工具', planned: 3500, actual: 2900, status: '待审批' },
+          { id: 'b_4', item: '嘉宾差旅与周边纪念礼盒', category: '差旅物料', planned: 4500, actual: 3200, status: '计划中' },
+          { id: 'b_5', item: '直播推流与摄影剪辑外包', category: '场地与设备', planned: 2500, actual: 2700, status: '待审批' },
+        ],
+      },
+    ],
+    highlights: [
+      { id: 'hl_over', collectionId: 'expenses', field: 'variance', operator: '<', value: 0, tone: 'danger', label: '单项超支' },
+      { id: 'hl_cap', collectionId: 'expenses', field: 'actual', operator: '>', varRef: 'single_item_cap', tone: 'warning', label: '超过单项预警线' },
+    ],
+    surface: [
+      {
+        id: 'kpi_budget',
+        type: 'kpi-row',
+        items: [
+          { label: '实际总支出', formula: 'SUM(expenses, actual)', format: 'currency', tone: 'accent', thresholdRule: { operator: '>', varRef: 'total_budget', tone: 'danger' } },
+          { label: '剩余总预算', formula: 'vars.total_budget - SUM(expenses, actual)', format: 'currency', tone: 'success', thresholdRule: { operator: '<', value: 0, tone: 'danger' } },
+          { label: '已支付金额', formula: 'SUM_WHERE(expenses, actual, status, "已支付")', format: 'currency', tone: 'info' },
+          { label: '待审批金额', formula: 'SUM_WHERE(expenses, actual, status, "待审批")', format: 'currency', tone: 'warning' },
+        ],
+      },
+      {
+        id: 'controls_budget',
+        type: 'controls',
+        title: '预算边界与预警线',
+        variableIds: ['total_budget', 'single_item_cap'],
+        columns: 2,
+      },
+      {
+        id: 'progress_budget',
+        type: 'progress-list',
+        title: '预算消耗进度',
+        items: [
+          { label: '总预算使用率', currentFormula: 'SUM(expenses, actual)', targetFormula: 'vars.total_budget', unit: 'USD' },
+          { label: '已支付占比', currentFormula: 'SUM_WHERE(expenses, actual, status, "已支付")', targetFormula: 'SUM(expenses, planned)', unit: 'USD', tone: 'info' },
+        ],
+      },
+      {
+        id: 'chart_budget',
+        type: 'chart',
+        title: '各类别预算 vs 实际支出对比',
+        chartType: 'bar',
+        collectionId: 'expenses',
+        categoryField: 'category',
+        series: [
+          { id: 's_plan', label: '预算金额', source: 'field', field: 'planned', aggregate: 'sum', color: '#64748b' },
+          { id: 's_act', label: '实际支出', source: 'field', field: 'actual', aggregate: 'sum', color: '#d97706' },
+        ],
+        height: 260,
+      },
+      {
+        id: 'table_budget',
+        type: 'data-table',
+        title: '支出明细表（结余负值自动标红）',
+        collectionId: 'expenses',
+        sortable: true,
+        filterable: true,
+        editable: true,
+        exportable: true,
+      },
+      {
+        id: 'quick_add_budget',
+        type: 'quick-add',
+        title: '记一笔新预算项',
+        collectionId: 'expenses',
+        submitLabel: '添加到台账',
+      },
+    ],
+    suggestedMorphs: [
+      '只看 审批状态=待审批',
+      '加一个环形占比图',
+      '按 实际支出 降序',
+      '切换成看板视图',
+      '换成绿色主题',
+    ],
+  });
+}
+
 function buildGeneralIntentSpec(intent: string): MorphAppSpec {
   const cleanIntent = intent.trim() || '自定义智能微应用';
   const numMatch = cleanIntent.match(/(\d+(?:\.\d+)?)/);
@@ -1014,7 +1241,19 @@ export function synthesizeAppLocally(intent: string, rawData?: string): {
       narration: '识别为「多维加权决策」意图，已生成归一化权重滑块、实时排名矩阵、横向对比图与可编辑评分表。',
     };
   }
-  if (/复利|现金流|投资|理财|预算|贷款|定价|收益|roi|compound|finance|budget|loan|simulator|通胀/.test(lower)) {
+  if (/okr|关键结果|目标进度|里程碑|objective/i.test(lower)) {
+    return {
+      spec: buildOkrSpec(intent),
+      narration: '识别为「OKR 目标进度追踪」意图，已生成达成率计算字段、进度条列表、风险预警滑块与可编辑台账。',
+    };
+  }
+  if (/预算|台账|开支|报销|费用清单|账本|ledger|expense/i.test(lower) && !/复利|定投|通胀|compound/.test(lower)) {
+    return {
+      spec: buildBudgetSpec(intent),
+      narration: '识别为「预算与支出台账」意图，已生成预算上限滑块、分类合计 KPI、超支高亮规则与对比柱状图。',
+    };
+  }
+  if (/复利|现金流|投资|理财|贷款|定价|收益|roi|compound|finance|loan|simulator|通胀/.test(lower)) {
     return {
       spec: buildFinanceSpec(intent),
       narration: '识别为「财务推演模拟」意图，已生成参数滑块、动态年度复利计算集合、通胀折现对比曲线与明细表。',
@@ -1051,7 +1290,9 @@ export interface MorphResult {
 function findMatchingField(coll: CollectionDef, instruction: string, numericOnly = false): FieldDef | undefined {
   const lower = instruction.toLowerCase();
   const candidates = numericOnly ? coll.fields.filter((f) => isNumericFieldType(f.type)) : coll.fields;
-  for (const f of candidates) {
+  // Prefer longest label/id match so "实际支出" matches before "支出"
+  const sorted = [...candidates].sort((a, b) => Math.max(b.label.length, b.id.length) - Math.max(a.label.length, a.id.length));
+  for (const f of sorted) {
     if (lower.includes(f.label.toLowerCase()) || lower.includes(f.id.toLowerCase())) {
       return f;
     }
@@ -1059,11 +1300,23 @@ function findMatchingField(coll: CollectionDef, instruction: string, numericOnly
   return candidates[0];
 }
 
-export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string): MorphResult {
-  const next = deepClone(currentSpec);
-  const patches: SurfacePatchOp[] = [];
-  const actions: string[] = [];
-  const text = instruction.trim();
+function splitCompoundInstruction(instruction: string): string[] {
+  const raw = instruction.trim();
+  if (!raw) return [];
+  const parts = raw
+    .split(/\s*(?:，\s*并且|,\s*and\s+|并且|而且|同时|然后|；|;)\s*/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  return parts.length > 1 ? parts : [raw];
+}
+
+function applySingleMorphClause(
+  next: MorphAppSpec,
+  clause: string,
+  patches: SurfacePatchOp[],
+  actions: string[],
+) {
+  const text = clause.trim();
   const lower = text.toLowerCase();
   const primaryColl = next.collections[0];
 
@@ -1080,7 +1333,137 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     }
   }
 
-  // 2. Rename title
+  // 2. Clear or set global view filter
+  if (/清除筛选|取消筛选|重置筛选|显示全部|clear\s+filter|reset\s+filter/i.test(lower)) {
+    if (next.filter) {
+      delete next.filter;
+      patches.push({ op: 'remove', path: '/filter', summary: '清除全局视图筛选' });
+      actions.push('已清除全局视图筛选，恢复显示全部记录');
+    } else {
+      actions.push('当前未启用筛选条件，已展示全部记录');
+    }
+  } else if (/^(?:只看|仅显示|仅看|筛选|过滤|filter\b)/i.test(text) && primaryColl) {
+    const numFilterMatch = text.match(/(超过|大于|高于|>=|>|低于|小于|<=|<|等于|==|!=)\s*(-?\d+(?:\.\d+)?)/i);
+    if (numFilterMatch) {
+      const opRaw = numFilterMatch[1];
+      const valNum = Number(numFilterMatch[2]);
+      const operator: FilterOperator =
+        opRaw === '>=' ? '>=' : opRaw === '<=' ? '<=' : opRaw === '!=' ? '!=' : /等于|==/.test(opRaw) ? '==' : /低|小|</.test(opRaw) ? '<' : '>';
+      const targetField = findMatchingField(primaryColl, text, true);
+      if (targetField) {
+        next.filter = {
+          collectionId: primaryColl.id,
+          field: targetField.id,
+          operator,
+          value: valNum,
+          label: `${targetField.label} ${operator} ${valNum}`,
+        };
+        patches.push({ op: 'replace', path: '/filter', summary: `设置全局筛选：${next.filter.label}`, value: next.filter });
+        actions.push(`已启用全局筛选：${next.filter.label}`);
+      }
+    } else {
+      const rest = text.replace(/^(?:只看|仅显示|仅看|筛选|过滤|filter)\s*/i, '').trim();
+      const kvMatch = rest.match(/^([^\s=＝:：]+)\s*(?:==|=|＝|:|：|为|是|包含|contains)\s*[「"']?([^」"'\n]+)[」"']?$/i);
+      if (kvMatch) {
+        const fieldHint = kvMatch[1].trim();
+        const valStr = kvMatch[2].trim();
+        const op: FilterOperator = /包含|contains/i.test(rest) ? 'contains' : '==';
+        const matchedField =
+          primaryColl.fields.find((f) => f.label.toLowerCase() === fieldHint.toLowerCase() || f.id.toLowerCase() === fieldHint.toLowerCase()) ??
+          primaryColl.fields.find((f) => f.label.toLowerCase().includes(fieldHint.toLowerCase())) ??
+          primaryColl.fields.find((f) => f.type === 'status' || f.type === 'tag') ??
+          primaryColl.fields[0];
+        if (matchedField) {
+          next.filter = {
+            collectionId: primaryColl.id,
+            field: matchedField.id,
+            operator: op,
+            value: valStr,
+            label: `${matchedField.label} ${op === 'contains' ? '包含' : '='} ${valStr}`,
+          };
+          patches.push({ op: 'replace', path: '/filter', summary: `设置全局筛选：${next.filter.label}`, value: next.filter });
+          actions.push(`已启用全局筛选：${next.filter.label}`);
+        }
+      } else if (rest) {
+        // Match value directly against status/tag options, otherwise text contains on first text field
+        const cleanVal = rest.replace(/^[「"']|[」"']$/g, '').replace(/(?:的记录|的项目|的任务|条目)$/, '').trim();
+        const catField = primaryColl.fields.find((f) =>
+          (f.options ?? []).some((opt) => opt.toLowerCase() === cleanVal.toLowerCase() || opt.toLowerCase().includes(cleanVal.toLowerCase())),
+        );
+        if (catField) {
+          const exactOpt = catField.options!.find((opt) => opt.toLowerCase() === cleanVal.toLowerCase())
+            ?? catField.options!.find((opt) => opt.toLowerCase().includes(cleanVal.toLowerCase()))
+            ?? cleanVal;
+          next.filter = {
+            collectionId: primaryColl.id,
+            field: catField.id,
+            operator: '==',
+            value: exactOpt,
+            label: `${catField.label} = ${exactOpt}`,
+          };
+          patches.push({ op: 'replace', path: '/filter', summary: `设置全局筛选：${next.filter.label}`, value: next.filter });
+          actions.push(`已启用全局筛选：${next.filter.label}`);
+        } else {
+          const textField = primaryColl.fields.find((f) => f.type === 'text') ?? primaryColl.fields[0];
+          next.filter = {
+            collectionId: primaryColl.id,
+            field: textField.id,
+            operator: 'contains',
+            value: cleanVal,
+            label: `${textField.label} 包含「${cleanVal}」`,
+          };
+          patches.push({ op: 'replace', path: '/filter', summary: `设置全局筛选：${next.filter.label}`, value: next.filter });
+          actions.push(`已启用全局筛选：${next.filter.label}`);
+        }
+      }
+    }
+  }
+
+  // 3. Theme accent switch
+  if (/主题|配色|颜色|色调|accent|theme|换成|改为.*色/i.test(lower)) {
+    const themePairs: Array<[RegExp, ThemeAccent, string]> = [
+      [/蓝|cobalt|blue/i, 'cobalt', '钴蓝色'],
+      [/紫|violet|purple/i, 'violet', '星云紫'],
+      [/绿|emerald|green/i, 'emerald', '翡翠绿'],
+      [/琥珀|橙|黄|amber|orange/i, 'amber', '琥珀橙'],
+      [/玫|红|粉|rose|red|pink/i, 'rose', '玫瑰红'],
+      [/灰|石板|slate|gray/i, 'slate', '石板灰'],
+    ];
+    for (const [re, accent, label] of themePairs) {
+      if (re.test(text) && !/标红|标绿|标黄|高亮|highlight/.test(lower)) {
+        next.themeAccent = accent;
+        patches.push({ op: 'replace', path: '/themeAccent', summary: `主题色切换为 ${label} (${accent})`, value: accent });
+        actions.push(`已切换主题强调色为「${label}」`);
+        break;
+      }
+    }
+  }
+
+  // 4. Sort order morph on data tables
+  const sortMatch = text.match(/(?:按|按照|sort\s+by)\s*([^\s，,。]+)\s*(升序|降序|从高到低|从低到高|从小到大|从大到小|asc|desc|排序)?/i);
+  if (sortMatch && primaryColl && /排序|升序|降序|从高到低|从低到高|sort\s+by/i.test(lower)) {
+    const fieldHint = sortMatch[1].trim();
+    const dirRaw = (sortMatch[2] ?? '').toLowerCase();
+    const dir: 'asc' | 'desc' = /升序|从低到高|从小到大|asc/.test(dirRaw) ? 'asc' : 'desc';
+    const targetField =
+      primaryColl.fields.find((f) => f.label.toLowerCase().includes(fieldHint.toLowerCase()) || f.id.toLowerCase() === fieldHint.toLowerCase()) ??
+      findMatchingField(primaryColl, text, true);
+    if (targetField) {
+      let updated = false;
+      for (const node of next.surface) {
+        if (node.type === 'data-table' && node.collectionId === primaryColl.id) {
+          node.defaultSort = { field: targetField.id, dir };
+          updated = true;
+        }
+      }
+      if (updated) {
+        patches.push({ op: 'replace', path: '/surface/data-table/defaultSort', summary: `表格默认按「${targetField.label}」${dir === 'asc' ? '升序' : '降序'}排列` });
+        actions.push(`已将明细表默认按「${targetField.label}」${dir === 'asc' ? '升序' : '降序'}排列`);
+      }
+    }
+  }
+
+  // 5. Rename title
   const renameMatch = text.match(/(?:把标题改为|改名为|重命名为|标题改为|rename(?:\s+title)?\s+to)\s*[「"']?([^」"'\n]+)[」"']?/i);
   if (renameMatch && renameMatch[1].trim()) {
     const newTitle = renameMatch[1].trim();
@@ -1089,8 +1472,48 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     actions.push(`已将标题修改为「${newTitle}」`);
   }
 
-  // 3. Add a new column/field
-  const addColMatch = text.match(/(?:增加一列|添加一列|新增一列|加一列|新增字段|增加字段|add\s+column|add\s+field)\s*[：:\s]*[「"']?([^\s，,。；;」"']+)[」"']?/i);
+  // 6. Add computed formula column (e.g. "新增计算列 年费 = 月费 * 12")
+  const computedColMatch = text.match(/(?:新增计算列|增加计算列|添加计算列|计算列|computed\s+(?:column|field))\s*[：:\s]*[「"']?([^\s=＝」"']+)[」"']?\s*[=＝]\s*(.+)/i);
+  if (computedColMatch && primaryColl && !primaryColl.dynamic) {
+    const colLabel = computedColMatch[1].trim();
+    let expr = computedColMatch[2].trim();
+    // Replace field labels / ids in expr with row.<fieldId> (longest first)
+    const sortedFields = [...primaryColl.fields].sort((a, b) => b.label.length - a.label.length);
+    for (const f of sortedFields) {
+      if (f.label && expr.includes(f.label)) {
+        expr = expr.split(f.label).join(`row.${f.id}`);
+      } else if (new RegExp(`(?<!row\\.)\\b${f.id}\\b`).test(expr)) {
+        expr = expr.replace(new RegExp(`(?<!row\\.)\\b${f.id}\\b`, 'g'), `row.${f.id}`);
+      }
+    }
+    try {
+      parseFormula(expr);
+      const colId = asIdentifier(colLabel, `calc_${primaryColl.fields.length + 1}`, false);
+      const isCurr = /价|费|额|成本|预算|总包|收入|支出|年费|月费|price|cost|budget|salary/i.test(colLabel);
+      const isPct = /率|占比|pct|percent|rate/i.test(colLabel);
+      const newField: FieldDef = {
+        id: colId,
+        label: colLabel,
+        type: isCurr ? 'currency' : isPct ? 'percent' : 'number',
+        computedFormula: expr,
+      };
+      primaryColl.fields.push(newField);
+      for (const node of next.surface) {
+        if (node.type === 'data-table' && node.collectionId === primaryColl.id && node.visibleFields) {
+          if (!node.visibleFields.includes(colId)) node.visibleFields.push(colId);
+        }
+      }
+      patches.push({ op: 'add', path: `/collections/${primaryColl.id}/fields/${colId}`, summary: `新增计算列「${colLabel}」= ${expr}`, value: newField });
+      actions.push(`已新增公式计算列「${colLabel}」（公式：${expr}）`);
+    } catch {
+      // Invalid formula expression - fall through gracefully
+    }
+  }
+
+  // 7. Add a new column/field
+  const addColMatch = !computedColMatch
+    ? text.match(/(?:增加一列|添加一列|新增一列|加一列|新增字段|增加字段|add\s+column|add\s+field)\s*[：:\s]*[「"']?([^\s，,。；;」"']+)[」"']?/i)
+    : null;
   if (addColMatch && addColMatch[1] && primaryColl && !primaryColl.dynamic) {
     const colLabel = addColMatch[1].trim();
     const colId = asIdentifier(colLabel, `col_${primaryColl.fields.length + 1}`, false);
@@ -1103,7 +1526,6 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
       for (const r of primaryColl.records) {
         r[colId] = isNum ? 0 : '';
       }
-      // Also expose in existing data-table nodes
       for (const node of next.surface) {
         if (node.type === 'data-table' && node.collectionId === primaryColl.id && node.visibleFields) {
           if (!node.visibleFields.includes(colId)) node.visibleFields.push(colId);
@@ -1117,7 +1539,54 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     }
   }
 
-  // 4. Add a new record via natural language
+  // 8. Remove column or surface block
+  const removeMatch = text.match(/^(?:删除|移除|去掉|隐藏|remove|delete|hide)\s*(.+)/i);
+  if (removeMatch && removeMatch[1]) {
+    const target = removeMatch[1].trim();
+    const blockMatchers: Array<[RegExp, SurfaceNode['type'], string]> = [
+      [/图表|柱状图|折线图|环形图|chart/i, 'chart', '图表'],
+      [/看板|kanban/i, 'kanban', '看板'],
+      [/卡片|card/i, 'card-grid', '卡片视图'],
+      [/快速添加|快捷添加|新增表单|quick[\s-]?add/i, 'quick-add', '快速添加表单'],
+      [/进度条|进度列表|progress/i, 'progress-list', '进度条列表'],
+      [/提示|说明卡|callout/i, 'callout', '提示卡'],
+      [/表格|明细表|table/i, 'data-table', '数据表'],
+    ];
+    let removedSomething = false;
+    for (const [re, nodeType, label] of blockMatchers) {
+      if (re.test(target)) {
+        const beforeLen = next.surface.length;
+        next.surface = next.surface.filter((n) => n.type !== nodeType);
+        if (next.surface.length < beforeLen) {
+          patches.push({ op: 'remove', path: `/surface/${nodeType}`, summary: `移除${label}区块` });
+          actions.push(`已移除「${label}」区块`);
+          removedSomething = true;
+          break;
+        }
+      }
+    }
+    if (!removedSomething && primaryColl && primaryColl.fields.length > 1) {
+      const cleanCol = target.replace(/(?:这一列|一列|字段|列|column|field)/gi, '').replace(/[「"']/g, '').trim();
+      const matched = primaryColl.fields.find(
+        (f) => f.label.toLowerCase() === cleanCol.toLowerCase() || f.id.toLowerCase() === cleanCol.toLowerCase(),
+      );
+      if (matched) {
+        primaryColl.fields = primaryColl.fields.filter((f) => f.id !== matched.id);
+        for (const node of next.surface) {
+          if (node.type === 'data-table' && node.collectionId === primaryColl.id && node.visibleFields) {
+            node.visibleFields = node.visibleFields.filter((id) => id !== matched.id);
+          }
+          if (node.type === 'quick-add' && node.collectionId === primaryColl.id && node.fields) {
+            node.fields = node.fields.filter((id) => id !== matched.id);
+          }
+        }
+        patches.push({ op: 'remove', path: `/collections/${primaryColl.id}/fields/${matched.id}`, summary: `移除字段「${matched.label}」` });
+        actions.push(`已移除字段「${matched.label}」`);
+      }
+    }
+  }
+
+  // 9. Add a new record via natural language
   const addRowMatch = text.match(/(?:添加一条记录|新增一条记录|添加记录|新增记录|加一条|add\s+record|add\s+row|add\s+item)\s*[：:\s]*(.+)/i);
   if (addRowMatch && addRowMatch[1].trim() && primaryColl && !primaryColl.dynamic) {
     const payload = addRowMatch[1].trim();
@@ -1134,7 +1603,7 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     actions.push(`已新增记录「${payload}」`);
   }
 
-  // 5. Add conditional highlight rule (e.g. "把超过 5000 的标红", "低于 80 标绿", "highlight > 100")
+  // 10. Add conditional highlight rule (e.g. "把超过 5000 的标红", "低于 80 标绿", "highlight > 100")
   const hlMatch = text.match(/(超过|大于|高于|>=|>|低于|小于|<=|<)\s*(\d+(?:\.\d+)?)\s*(?:的)?.*?(标红|变红|红色|警示|标绿|绿色|标黄|高亮|highlight|red|green|amber)/i)
     ?? text.match(/(标红|高亮|highlight).*?(超过|大于|高于|>=|>|低于|小于|<=|<)\s*(\d+(?:\.\d+)?)/i);
   if (hlMatch && primaryColl) {
@@ -1163,8 +1632,8 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     }
   }
 
-  // 6. Add interactive slider / variable
-  if (/滑块|slider|阈值|税率|折扣|系数/.test(lower) && !hlMatch) {
+  // 11. Add interactive slider / variable
+  if (/滑块|slider|阈值|税率|折扣|系数/.test(lower) && !hlMatch && !removeMatch) {
     const customLabel =
       /税率|tax/.test(lower) ? '税率调节' :
       /折扣|discount/.test(lower) ? '折扣系数' :
@@ -1203,7 +1672,6 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
         next.surface.splice(1, 0, ctrlNode);
         patches.push({ op: 'add', path: '/surface/1', summary: `新增交互滑块面板「${customLabel}」`, value: ctrlNode });
       }
-      // If threshold/budget slider and numeric field exists, auto-bind highlight rule
       if (primaryColl && /阈值|预算|threshold|budget/.test(lower)) {
         const nf = findMatchingField(primaryColl, text, true);
         if (nf) {
@@ -1222,9 +1690,27 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     }
   }
 
-  // 7. View switches / additions: Kanban, Card Grid, Data Table, Charts
-  if (/看板|kanban/i.test(lower) && primaryColl) {
-    // Ensure a status field exists on primaryColl
+  // 12. Add Progress List view
+  if (/进度条|进度列表|目标进度|progress[\s-]?list/i.test(lower) && !removeMatch && primaryColl) {
+    const numField = findMatchingField(primaryColl, text, true);
+    const labelField = primaryColl.fields.find((f) => f.type === 'text')?.id ?? primaryColl.fields[0].id;
+    if (numField && !next.surface.some((n) => n.type === 'progress-list')) {
+      const progressNode: SurfaceNode = {
+        id: newSpecId('progress'),
+        type: 'progress-list',
+        title: `${primaryColl.name} · 达成进度`,
+        collectionId: primaryColl.id,
+        labelField,
+        valueField: numField.id,
+      };
+      next.surface.splice(Math.min(2, next.surface.length), 0, progressNode);
+      patches.push({ op: 'add', path: '/surface/2', summary: '新增进度条列表视图', value: progressNode });
+      actions.push(`已新增「${progressNode.title}」进度条视图`);
+    }
+  }
+
+  // 13. View switches / additions: Kanban, Card Grid, Data Table, Charts
+  if (/看板|kanban/i.test(lower) && !removeMatch && primaryColl) {
     let statusField = primaryColl.fields.find((f) => f.type === 'status') ?? primaryColl.fields.find((f) => f.type === 'tag');
     if (!statusField) {
       statusField = { id: 'status', label: '状态', type: 'status', options: ['待处理', '进行中', '已完成'] };
@@ -1261,7 +1747,7 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     }
   }
 
-  if (/卡片|card/i.test(lower) && primaryColl) {
+  if (/卡片|card/i.test(lower) && !removeMatch && primaryColl) {
     const titleField = primaryColl.fields.find((f) => f.type === 'text')?.id ?? primaryColl.fields[0].id;
     const metricField = primaryColl.fields.find((f) => isNumericFieldType(f.type))?.id;
     const badgeField = primaryColl.fields.find((f) => f.type === 'status' || f.type === 'tag')?.id;
@@ -1287,7 +1773,7 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     }
   }
 
-  if ((/表格|明细表|table/i.test(lower)) && primaryColl && !next.surface.some((n) => n.type === 'data-table')) {
+  if (/表格|明细表|table/i.test(lower) && !removeMatch && primaryColl && !next.surface.some((n) => n.type === 'data-table')) {
     const tableNode: SurfaceNode = {
       id: newSpecId('table'),
       type: 'data-table',
@@ -1303,7 +1789,7 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     actions.push('已追加可编辑明细数据表');
   }
 
-  if (/柱状图|条形图|折线图|曲线图|饼图|环形图|图表|chart|bar|line|donut|pie/i.test(lower) && primaryColl) {
+  if (/柱状图|条形图|折线图|曲线图|饼图|环形图|图表|chart|bar|line|donut|pie/i.test(lower) && !removeMatch && primaryColl) {
     const chartType: ChartType = /折线|曲线|line/i.test(lower)
       ? 'line'
       : /饼|环形|占比|donut|pie/i.test(lower)
@@ -1340,9 +1826,21 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
     patches.push({ op: 'add', path: '/surface/2', summary: `新增 ${chartType} 可视化图表`, value: chartNode });
     actions.push(`已添加「${chartNode.title}」`);
   }
+}
+
+export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string): MorphResult {
+  const next = deepClone(currentSpec);
+  const patches: SurfacePatchOp[] = [];
+  const actions: string[] = [];
+  const clauses = splitCompoundInstruction(instruction);
+
+  for (const clause of clauses) {
+    applySingleMorphClause(next, clause, patches, actions);
+  }
 
   // Fallback: if no specific structural rule matched, add an insightful callout / note block so the morph is always tangible
   if (!actions.length) {
+    const text = instruction.trim();
     const calloutNode: SurfaceNode = {
       id: newSpecId('callout'),
       type: 'callout',
@@ -1358,10 +1856,11 @@ export function morphAppLocally(currentSpec: MorphAppSpec, instruction: string):
   next.version = (currentSpec.version ?? 1) + 1;
   next.updatedAt = isoNow();
   const validated = validateAndNormalizeAppSpec(next);
+  const finalPatches = patches.length ? patches : computeSpecDiffPatches(currentSpec, validated);
 
   return {
     nextSpec: validated,
-    patches,
+    patches: finalPatches,
     summary: actions.join('；'),
   };
 }

@@ -17,12 +17,13 @@ import { fileURLToPath } from 'node:url';
 import { isoNow, newSpecId, validateAndNormalizeAppSpec } from '../shared/a2ui';
 import { AgUiEvent, EngineMode, buildWebMcpContracts, encodeSseEvent } from '../shared/agui';
 import { morphAppLocally, synthesizeAppLocally } from '../shared/compiler';
-import { LlmConfig, morphWithLlm, synthesizeWithLlm, testLlmConnection } from '../shared/llmAdapter';
+import { LlmConfig, morphWithLlm, synthesizeWithLlm, testLlmConnection, validateLlmBaseUrl } from '../shared/llmAdapter';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 function sendSse(res: express.Response, event: AgUiEvent) {
+  if (res.writableEnded || res.destroyed) return;
   res.write(encodeSseEvent(event));
 }
 
@@ -51,13 +52,32 @@ export function createApp() {
       res.status(400).json({ ok: false, latencyMs: 0, message: '请填写完整的 Base URL 和模型名称' });
       return;
     }
+    const urlCheck = validateLlmBaseUrl(llm.baseUrl);
+    if (!urlCheck.ok) {
+      res.status(400).json({ ok: false, latencyMs: 0, message: urlCheck.error });
+      return;
+    }
     const result = await testLlmConnection({
       enabled: true,
-      baseUrl: llm.baseUrl,
+      baseUrl: urlCheck.normalized,
       apiKey: typeof llm.apiKey === 'string' ? llm.apiKey : '',
       model: llm.model,
     });
     res.status(result.ok ? 200 : 502).json(result);
+  });
+
+  app.post('/api/ag-ui/validate', (req, res) => {
+    const rawSpec = req.body?.spec;
+    if (!rawSpec || typeof rawSpec !== 'object') {
+      res.status(400).json({ ok: false, error: '请提供待校验的 A2UI spec 对象' });
+      return;
+    }
+    const spec = validateAndNormalizeAppSpec(rawSpec);
+    res.json({
+      ok: true,
+      spec,
+      tools: buildWebMcpContracts(spec),
+    });
   });
 
   app.post('/api/ag-ui/synthesize', async (req, res) => {
@@ -74,6 +94,11 @@ export function createApp() {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
+
+    let clientClosed = false;
+    req.on('close', () => {
+      clientClosed = true;
+    });
 
     const runId = newSpecId('run');
     const startedAt = Date.now();
@@ -183,7 +208,9 @@ export function createApp() {
       ...(usedModel ? { model: usedModel } : {}),
     });
 
-    res.end();
+    if (!clientClosed && !res.writableEnded) {
+      res.end();
+    }
   });
 
   app.post('/api/ag-ui/morph', async (req, res) => {
@@ -202,6 +229,11 @@ export function createApp() {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
+
+    let clientClosed = false;
+    req.on('close', () => {
+      clientClosed = true;
+    });
 
     const runId = newSpecId('morph');
     const startedAt = Date.now();
@@ -304,7 +336,9 @@ export function createApp() {
       ...(usedModel ? { model: usedModel } : {}),
     });
 
-    res.end();
+    if (!clientClosed && !res.writableEnded) {
+      res.end();
+    }
   });
 
   // Serve built frontend in production
