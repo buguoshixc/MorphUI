@@ -3,15 +3,27 @@ import request from 'supertest';
 import { validateAndNormalizeAppSpec } from '../shared/a2ui';
 import { buildWebMcpContracts, computeSpecDiffPatches, parseSseBuffer } from '../shared/agui';
 import { SAMPLE_SAAS_CSV, STARTER_SCENARIOS, morphAppLocally, parseStructuredData, synthesizeAppLocally } from '../shared/compiler';
-import { evaluateFormula, evaluateTemplate, niceAxisRange, tryEvaluateFormula } from '../shared/formula';
+import {
+  FORMULA_FUNCTION_DOCS,
+  evaluateFormula,
+  evaluateTemplate,
+  niceAxisRange,
+  tryEvaluateFormula,
+  validateFormulaSyntax,
+} from '../shared/formula';
 import { validateLlmBaseUrl } from '../shared/llmAdapter';
 import {
   buildFormulaEnv,
   evaluateChartData,
   evaluateDecisionMatrix,
+  evaluatePivotSummary,
   evaluateProgressList,
+  evaluateScatterData,
+  evaluateTimeline,
   generateMarkdownReport,
+  generateStandaloneHtmlReport,
   resolveCollectionRecords,
+  summarizeAppStateForAgent,
 } from '../shared/runtime';
 import {
   decodeSpecFromShareToken,
@@ -59,6 +71,40 @@ describe('Safe Formula Engine (no eval)', () => {
     expect(evaluateFormula('MAX_VAL(12, 4, 28, -2)', {})).toBe(28);
     expect(evaluateFormula('COALESCE("", null, "ok", "later")', {})).toBe('ok');
     expect(evaluateFormula('CONCAT("A2UI-", 2, ".0")', {})).toBe('A2UI-2.0');
+  });
+
+  it('evaluates v3.0 conditional stats, text, and date functions (COUNT_IF, SUM_IF, AVG_IF, STDEV, PERCENTILE, SUMPRODUCT, DAYS_BETWEEN, CONTAINS)', () => {
+    const env = {
+      collections: {
+        items: {
+          records: [
+            { id: '1', name: 'Alpha AI', price: 100, qty: 2, score: 80 },
+            { id: '2', name: 'Beta Tool', price: 200, qty: 3, score: 90 },
+            { id: '3', name: 'Gamma AI', price: 400, qty: 1, score: 100 },
+            { id: '4', name: 'Delta', price: 500, qty: 4, score: 70 },
+          ],
+        },
+      },
+    };
+    expect(evaluateFormula('COUNT_IF(items, price, ">=", 200)', env)).toBe(3);
+    expect(evaluateFormula('COUNT_IF(items, name, "contains", "ai")', env)).toBe(2);
+    expect(evaluateFormula('SUM_IF(items, price, score, ">=", 90)', env)).toBe(600);
+    expect(evaluateFormula('AVG_IF(items, score, price, "<=", 200)', env)).toBe(85);
+    expect(evaluateFormula('SUMPRODUCT(items, price, qty)', env)).toBe(100 * 2 + 200 * 3 + 400 * 1 + 500 * 4);
+    expect(evaluateFormula('PERCENTILE(items, score, 50)', env)).toBe(85);
+    expect(evaluateFormula('PERCENTILE(items, score, 100)', env)).toBe(100);
+    expect(evaluateFormula('ROUND(STDEV(items, score), 2)', env)).toBeCloseTo(11.18, 2);
+    expect(evaluateFormula('DAYS_BETWEEN("2026-01-01", "2026-01-11")', env)).toBe(10);
+    expect(evaluateFormula('CONTAINS("MorphUI Engine", "morph")', env)).toBe(true);
+    expect(evaluateFormula('LEN(UPPER("abc"))', env)).toBe(3);
+    expect(evaluateFormula('LOWER("A2UI")', env)).toBe('a2ui');
+    expect(evaluateFormula('ROUND(LOG(100, 10), 4)', env)).toBe(2);
+    expect(evaluateFormula('ROUND(EXP(0), 4)', env)).toBe(1);
+    expect(String(evaluateFormula('TODAY()', env))).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+
+    expect(validateFormulaSyntax('SUM(items, price) * 1.1').ok).toBe(true);
+    expect(validateFormulaSyntax('SUM(items,').ok).toBe(false);
+    expect(FORMULA_FUNCTION_DOCS.length).toBeGreaterThanOrEqual(20);
   });
 
   it('computes niceAxisRange across positive, negative, and mixed spans', () => {
@@ -163,6 +209,129 @@ describe('Runtime Evaluator (Multi-Pass Computed Fields, Lower-Is-Better Matrix,
     expect(md).toContain('## 核心指标');
     expect(md).toContain('| 关键结果 |');
   });
+
+  it('keeps KPI/formula evaluation consistent with active global view filters', () => {
+    const { spec } = synthesizeAppLocally('SaaS 采购报价对比', SAMPLE_SAAS_CSV);
+    const totalAll = evaluateFormula('COUNT(items)', buildFormulaEnv(spec));
+    expect(totalAll).toBe(6);
+
+    const filtered = morphAppLocally(spec, '只看 已采购').nextSpec;
+    const totalFiltered = evaluateFormula('COUNT(items)', buildFormulaEnv(filtered));
+    expect(totalFiltered).toBe(3);
+    const totalUnfiltered = evaluateFormula('COUNT(items)', buildFormulaEnv(filtered, { applyFilter: false }));
+    expect(totalUnfiltered).toBe(6);
+  });
+
+  it('evaluates pivot-summary, timeline (date & numeric), and 2D scatter quadrant nodes', () => {
+    const { spec: rmSpec } = synthesizeAppLocally('产品发布路线图与甘特时间轴排期');
+    const tlNode = rmSpec.surface.find((n) => n.type === 'timeline');
+    expect(tlNode?.type).toBe('timeline');
+    if (tlNode && tlNode.type === 'timeline') {
+      const tl = evaluateTimeline(rmSpec, tlNode);
+      expect(tl.mode).toBe('date');
+      expect(tl.items.length).toBe(6);
+      expect(tl.ticks.length).toBe(5);
+      expect(tl.items.every((i) => i.widthPct >= 4 && i.durationDays >= 1)).toBe(true);
+    }
+
+    const pivotNode = rmSpec.surface.find((n) => n.type === 'pivot-summary');
+    expect(pivotNode?.type).toBe('pivot-summary');
+    if (pivotNode && pivotNode.type === 'pivot-summary') {
+      const pv = evaluatePivotSummary(rmSpec, pivotNode);
+      expect(pv.totalCount).toBe(6);
+      expect(pv.rows.length).toBeGreaterThanOrEqual(3);
+      expect(pv.rows[0].metricValue).toBeGreaterThanOrEqual(pv.rows[pv.rows.length - 1].metricValue);
+    }
+
+    const { spec: aiSpec } = synthesizeAppLocally('AI 模型性价比二维象限评测');
+    const scatterNode = aiSpec.surface.find((n) => n.type === 'chart' && n.chartType === 'scatter');
+    expect(scatterNode?.type).toBe('chart');
+    if (scatterNode && scatterNode.type === 'chart') {
+      const sc = evaluateScatterData(aiSpec, scatterNode);
+      expect(sc.points.length).toBe(6);
+      expect(sc.showQuadrants).toBe(true);
+      expect(sc.xMedian).toBeGreaterThan(0);
+      expect(sc.yMedian).toBeGreaterThan(80);
+    }
+  });
+
+  it('generates XSS-safe standalone HTML reports for offline sharing & PDF print', () => {
+    const { spec } = synthesizeAppLocally('产品发布路线图与甘特时间轴排期');
+    spec.title = 'Q2 <script>alert("xss")</script> 路线图';
+    const html = generateStandaloneHtmlReport(spec);
+    expect(html).toContain('<!doctype html>');
+    expect(html).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
+    expect(html).not.toContain('<script>alert("xss")</script>');
+    expect(html).toContain('@media print');
+  });
+
+  it('evaluates numeric-mode timeline with durationField and agent summary with pivotSummaries & filtered counts', () => {
+    const spec = validateAndNormalizeAppSpec({
+      title: 'Numeric Sprint Timeline',
+      collections: [
+        {
+          id: 'tasks',
+          name: 'Tasks',
+          fields: [
+            { id: 'name', label: '任务', type: 'text' },
+            { id: 'day', label: '开始天', type: 'number' },
+            { id: 'dur', label: '工期', type: 'number' },
+            { id: 'status', label: '状态', type: 'status', options: ['进行中', '已完成'] },
+          ],
+          records: [
+            { id: 't1', name: 'A', day: 1, dur: 3, status: '已完成' },
+            { id: 't2', name: 'B', day: 4, dur: 5, status: '进行中' },
+          ],
+        },
+      ],
+      surface: [
+        { id: 'tl1', type: 'timeline', collectionId: 'tasks', labelField: 'name', startField: 'day', durationField: 'dur', statusField: 'status' },
+        { id: 'pv1', type: 'pivot-summary', collectionId: 'tasks', groupField: 'status', valueField: 'dur', aggregate: 'sum' },
+      ],
+    });
+
+    const tlNode = spec.surface[0];
+    expect(tlNode.type).toBe('timeline');
+    if (tlNode.type === 'timeline') {
+      const tl = evaluateTimeline(spec, tlNode);
+      expect(tl.mode).toBe('numeric');
+      expect(tl.items[0].startRaw).toBe('D1');
+      expect(tl.items[0].durationDays).toBe(3);
+      expect(tl.todayPct).toBeNull();
+    }
+
+    const filtered = morphAppLocally(spec, '只看 已完成').nextSpec;
+    const summary = summarizeAppStateForAgent(filtered);
+    expect(summary.collections[0].recordCount).toBe(1);
+    expect(summary.collections[0].totalRecordCount).toBe(2);
+    expect(summary.pivotSummaries.length).toBe(1);
+
+    const md = generateMarkdownReport(spec);
+    expect(md).toContain('| 状态 | 记录数 | 占比 |');
+  });
+
+  it('safely drops or normalizes malformed pivot-summary, timeline, and scatter nodes', () => {
+    const normalized = validateAndNormalizeAppSpec({
+      title: 'Malformed v3 Nodes',
+      collections: [
+        {
+          id: 'c1',
+          name: 'C1',
+          fields: [{ id: 'title', label: '标题', type: 'text' }],
+          records: [{ id: 'r1', title: 'Only Text' }],
+        },
+      ],
+      surface: [
+        { type: 'chart', chartType: 'scatter', collectionId: 'c1', xField: 'missing', yField: 'missing' },
+        { type: 'pivot-summary', collectionId: 'nonexistent', groupField: 'x' },
+        { type: 'timeline', collectionId: 'c1', labelField: 'title', startField: 'missing' },
+        { type: 'pivot-summary', collectionId: 'c1', groupField: 'missing_fallback' },
+      ],
+    });
+    // Scatter (needs numeric fields), missing-collection pivot, and missing-date/num timeline are dropped; valid pivot falls back to 'title'
+    expect(normalized.surface.length).toBe(1);
+    expect(normalized.surface[0].type).toBe('pivot-summary');
+  });
 });
 
 describe('Structured Data & Domain Intent Compilers', () => {
@@ -177,6 +346,15 @@ describe('Structured Data & Domain Intent Compilers', () => {
     expect(semiCsv?.rows.length).toBe(2);
     expect(semiCsv?.rows[0].Cost).toBe('120');
 
+    const quotedCsv = parseStructuredData('Name,Notes,Price\n"Acme, Inc.","Tier ""A""",450');
+    expect(quotedCsv?.format).toBe('csv');
+    expect(quotedCsv?.rows[0].Name).toBe('Acme, Inc.');
+    expect(quotedCsv?.rows[0].Notes).toBe('Tier "A"');
+
+    const tsv = parseStructuredData('Tool\tCost\tTier\nLinear\t160\tPro\nVercel\t240\tTeam');
+    expect(tsv?.format).toBe('tsv');
+    expect(tsv?.rows.length).toBe(2);
+
     const md = parseStructuredData(`| 名称 | 费用 | 状态 |\n| --- | --- | --- |\n| A | $120 | 进行中 |\n| B | $300 | 已完成 |`);
     expect(md?.format).toBe('markdown');
     expect(md?.rows.length).toBe(2);
@@ -186,8 +364,8 @@ describe('Structured Data & Domain Intent Compilers', () => {
     expect(json?.rows.length).toBe(2);
   });
 
-  it('ships 6 curated starter scenarios that all compile cleanly', () => {
-    expect(STARTER_SCENARIOS.length).toBe(6);
+  it('ships 8 curated starter scenarios that all compile cleanly', () => {
+    expect(STARTER_SCENARIOS.length).toBe(8);
     for (const sc of STARTER_SCENARIOS) {
       const { spec } = synthesizeAppLocally(sc.intent, sc.rawData);
       expect(spec.surface.length).toBeGreaterThanOrEqual(3);
@@ -286,6 +464,18 @@ describe('Natural-Language In-Place Morph Engine (v2.0)', () => {
     const r1 = morphAppLocally(s1.nextSpec, '删除 图表');
     expect(r1.nextSpec.surface.some((n) => n.type === 'chart')).toBe(false);
 
+    // v3.0 NL morphs: pivot-summary, timeline, scatter quadrant, area chart, bulk update
+    const p1 = morphAppLocally(spec, '按 当前状态 分组汇总，并且加一个散点象限图，并且加一个时间轴');
+    expect(p1.nextSpec.surface.some((n) => n.type === 'pivot-summary')).toBe(true);
+    expect(p1.nextSpec.surface.some((n) => n.type === 'chart' && n.chartType === 'scatter')).toBe(true);
+    expect(p1.nextSpec.surface.some((n) => n.type === 'timeline')).toBe(true);
+
+    const a1 = morphAppLocally(spec, '加一个面积图');
+    expect(a1.nextSpec.surface.some((n) => n.type === 'chart' && n.chartType === 'area')).toBe(true);
+
+    const b1 = morphAppLocally(spec, '把所有 评估中 改为 已审批');
+    expect(b1.nextSpec.collections[0].records.filter((r) => r.当前状态 === '已审批').length).toBe(2);
+
     // Granular diff patches
     const diffPatches = computeSpecDiffPatches(spec, s1.nextSpec);
     expect(diffPatches.some((p) => p.path === '/themeAccent')).toBe(true);
@@ -330,14 +520,17 @@ describe('Share Link Codec & Security Guards', () => {
 describe('AG-UI Express SSE Backend API', () => {
   const app = createApp();
 
-  it('responds healthy on GET /api/health', async () => {
+  it('responds healthy on GET /api/health with v3.0 metadata and security headers', async () => {
     const res = await request(app).get('/api/health');
     expect(res.status).toBe(200);
     expect(res.body.ok).toBe(true);
+    expect(res.body.version).toBe('3.0.0');
     expect(res.body.protocols).toContain('A2UI-1.0');
+    expect(res.body.protocols).toContain('W3C-WebMCP-11');
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
   });
 
-  it('rejects invalid protocol on POST /api/models/test and validates specs on POST /api/ag-ui/validate', async () => {
+  it('rejects invalid protocol on POST /api/models/test, validates specs, and exports HTML via POST /api/export/html', async () => {
     const badRes = await request(app)
       .post('/api/models/test')
       .send({ llm: { baseUrl: 'file:///tmp/x', model: 'test' } });
@@ -350,10 +543,23 @@ describe('AG-UI Express SSE Backend API', () => {
       .send({ spec });
     expect(valRes.status).toBe(200);
     expect(valRes.body.ok).toBe(true);
-    expect(valRes.body.tools.length).toBe(9);
+    expect(valRes.body.tools.length).toBe(11);
+
+    const htmlRes = await request(app)
+      .post('/api/export/html')
+      .send({ spec });
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers['content-type']).toContain('text/html');
+    expect(htmlRes.text).toContain(spec.title);
+
+    const badHtml = await request(app).post('/api/export/html').send({});
+    expect(badHtml.status).toBe(400);
+
+    const badSynth = await request(app).post('/api/ag-ui/synthesize').send({});
+    expect(badSynth.status).toBe(400);
   });
 
-  it('streams valid AG-UI SSE events for /api/ag-ui/synthesize and /api/ag-ui/morph with 9 WebMCP contracts', async () => {
+  it('streams valid AG-UI SSE events for /api/ag-ui/synthesize and /api/ag-ui/morph with 11 WebMCP contracts', async () => {
     const synthRes = await request(app)
       .post('/api/ag-ui/synthesize')
       .send({ intent: '14 天冲刺任务看板' });
@@ -367,7 +573,7 @@ describe('AG-UI Express SSE Backend API', () => {
     expect(types).toContain('RUN_FINISHED');
 
     const contractEv = events.find((e) => e.type === 'TOOL_CONTRACT_READY');
-    expect(contractEv?.type === 'TOOL_CONTRACT_READY' ? contractEv.tools.length : 0).toBe(9);
+    expect(contractEv?.type === 'TOOL_CONTRACT_READY' ? contractEv.tools.length : 0).toBe(11);
 
     const snapshotEv = events.find((e) => e.type === 'STATE_SNAPSHOT');
     expect(snapshotEv?.type).toBe('STATE_SNAPSHOT');
@@ -412,7 +618,49 @@ describe('W3C WebMCP ModelContext Registry', () => {
     expect(reg.listTools().length).toBe(0);
   });
 
-  it('builds 9 strongly-typed WebMCP tool contracts for any spec', () => {
+  it('validates tool arguments against JSON Schema (required, type, enum) before execution', async () => {
+    const reg = new WebMcpRegistry({ document: {}, navigator: {} });
+    let executed = false;
+    await reg.registerTool({
+      name: 'strict_tool',
+      description: 'Strict schema test',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', enum: ['fast', 'accurate'] },
+          limit: { type: 'number' },
+        },
+        required: ['mode'],
+      },
+      execute: (args) => {
+        executed = true;
+        return args;
+      },
+    });
+
+    const missingReq = await reg.invokeTool('strict_tool', {});
+    expect(missingReq.ok).toBe(false);
+    expect(missingReq.error).toContain('missing required parameter "mode"');
+    expect(executed).toBe(false);
+
+    const badEnum = await reg.invokeTool('strict_tool', { mode: 'turbo' });
+    expect(badEnum.ok).toBe(false);
+    expect(badEnum.error).toContain('must be one of');
+    expect(executed).toBe(false);
+
+    const badType = await reg.invokeTool('strict_tool', { mode: 'fast', limit: 'ten' });
+    expect(badType.ok).toBe(false);
+    expect(badType.error).toContain('must be a finite number');
+
+    const good = await reg.invokeTool('strict_tool', { mode: 'fast', limit: 10 });
+    expect(good.ok).toBe(true);
+    expect(executed).toBe(true);
+
+    reg.clearHistory();
+    expect(reg.getHistory().length).toBe(0);
+  });
+
+  it('builds 11 strongly-typed WebMCP tool contracts for any spec', () => {
     const { spec } = synthesizeAppLocally('SaaS 采购报价对比', SAMPLE_SAAS_CSV);
     const contracts = buildWebMcpContracts(spec);
     expect(contracts.map((c) => c.name)).toEqual([
@@ -424,6 +672,8 @@ describe('W3C WebMCP ModelContext Registry', () => {
       'morphui_filter_app',
       'morphui_evaluate_formula',
       'morphui_undo_redo',
+      'morphui_bulk_mutate',
+      'morphui_add_block',
       'morphui_morph_app',
     ]);
   });
