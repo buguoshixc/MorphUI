@@ -133,6 +133,46 @@ function defaultArgsForTool(tool: ModelContextTool, spec: MorphAppSpec | null): 
       2,
     );
   }
+  if (tool.name === 'morphui_bulk_mutate') {
+    const coll = spec?.collections.find((c) => !c.dynamic);
+    const firstText = coll?.fields.find((f) => f.type === 'text');
+    return JSON.stringify(
+      {
+        collectionId: coll?.id ?? 'items',
+        operations: [
+          {
+            op: 'add',
+            record: firstText ? { [firstText.id]: 'WebMCP 批量写入示例 A' } : { name: '批量项 A' },
+          },
+          {
+            op: 'add',
+            record: firstText ? { [firstText.id]: 'WebMCP 批量写入示例 B' } : { name: '批量项 B' },
+          },
+        ],
+      },
+      null,
+      2,
+    );
+  }
+  if (tool.name === 'morphui_add_block') {
+    const coll = spec?.collections[0];
+    const catField = coll?.fields.find((f) => f.type === 'status' || f.type === 'tag') ?? coll?.fields[0];
+    const numField = coll?.fields.find((f) => f.type === 'number' || f.type === 'currency' || f.type === 'percent');
+    return JSON.stringify(
+      {
+        position: 'bottom',
+        block: {
+          type: 'pivot-summary',
+          title: 'WebMCP 动态装配：分组透视汇总',
+          collectionId: coll?.id ?? 'items',
+          groupField: catField?.id ?? 'status',
+          ...(numField ? { valueField: numField.id, aggregate: 'sum' } : {}),
+        },
+      },
+      null,
+      2,
+    );
+  }
   return '{}';
 }
 
@@ -157,6 +197,9 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
   const [parseError, setParseError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [demoRunning, setDemoRunning] = useState(false);
+  const [playbookSteps, setPlaybookSteps] = useState<
+    Array<{ step: string; toolName: string; ok: boolean; durationMs: number; summary: string }>
+  >([]);
 
   // Live A2UI JSON Editor state
   const [editingA2ui, setEditingA2ui] = useState(false);
@@ -212,17 +255,52 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
   const handleRunAgentDemo = async () => {
     if (!spec || demoRunning) return;
     setDemoRunning(true);
+    const trace: Array<{ step: string; toolName: string; ok: boolean; durationMs: number; summary: string }> = [];
     try {
       const r1 = await registry.invokeTool('morphui_get_app_state', {});
       setLastResult(r1);
+      trace.push({
+        step: '1. 状态审计',
+        toolName: r1.toolName,
+        ok: r1.ok,
+        durationMs: r1.durationMs,
+        summary: r1.ok ? `读取 ${(r1.result as any)?.collections?.length ?? 0} 个集合与 ${(r1.result as any)?.kpis?.length ?? 0} 项 KPI` : r1.error ?? '失败',
+      });
+
       const coll = spec.collections[0];
       const numField = coll?.fields.find((f) => f.type === 'number' || f.type === 'currency' || f.type === 'percent');
       if (coll && numField) {
-        const r2 = await registry.invokeTool('morphui_evaluate_formula', {
-          formula: `ROUND(AVG(${coll.id}, ${numField.id}), 2)`,
-        });
+        const formula = `ROUND(PERCENTILE(${coll.id}, ${numField.id}, 75), 2)`;
+        const r2 = await registry.invokeTool('morphui_evaluate_formula', { formula });
         setLastResult(r2);
+        trace.push({
+          step: '2. P75 统计分析',
+          toolName: r2.toolName,
+          ok: r2.ok,
+          durationMs: r2.durationMs,
+          summary: r2.ok ? `${numField.label} P75 = ${String((r2.result as any)?.value)}` : r2.error ?? '失败',
+        });
       }
+
+      const catField = coll?.fields.find((f) => f.type === 'status' || f.type === 'tag');
+      if (coll && catField?.options?.[0]) {
+        const r3 = await registry.invokeTool('morphui_filter_app', {
+          action: 'query',
+          collectionId: coll.id,
+          field: catField.id,
+          operator: '==',
+          value: catField.options[0],
+        });
+        setLastResult(r3);
+        trace.push({
+          step: '3. 条件检索',
+          toolName: r3.toolName,
+          ok: r3.ok,
+          durationMs: r3.durationMs,
+          summary: r3.ok ? `命中 ${(r3.result as any)?.count ?? 0} 条「${catField.options[0]}」记录` : r3.error ?? '失败',
+        });
+      }
+
       const firstNumVar = spec.variables.find((v) => v.type === 'number');
       if (firstNumVar) {
         const curVal = Number(firstNumVar.value);
@@ -230,12 +308,20 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
         const max = firstNumVar.max ?? curVal + step * 2;
         const min = firstNumVar.min ?? 0;
         const nextVal = curVal + step <= max ? curVal + step : Math.max(min, curVal - step);
-        const r3 = await registry.invokeTool('morphui_set_variable', {
+        const r4 = await registry.invokeTool('morphui_set_variable', {
           variableId: firstNumVar.id,
           value: nextVal,
         });
-        setLastResult(r3);
+        setLastResult(r4);
+        trace.push({
+          step: '4. 响应式调参',
+          toolName: r4.toolName,
+          ok: r4.ok,
+          durationMs: r4.durationMs,
+          summary: r4.ok ? `${firstNumVar.label}: ${curVal} → ${nextVal}` : r4.error ?? '失败',
+        });
       }
+      setPlaybookSteps(trace);
     } finally {
       setDemoRunning(false);
     }
@@ -349,8 +435,31 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
                   className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-3 py-2 text-xs font-semibold text-accent transition-colors hover:bg-accent hover:text-accent-ink disabled:opacity-50"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  一键演练多步 WebMCP 智能体调用（读取 → 公式 → 调参）
+                  一键运行 4 步 WebMCP 智能体诊断闭环（审计 → 统计 → 检索 → 调参）
                 </button>
+
+                {playbookSteps.length > 0 && (
+                  <div className="space-y-1.5 rounded-xl border border-accent/30 bg-accent/5 p-3">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-accent">
+                      <span>智能体多步执行报告</span>
+                      <span className="font-mono">
+                        共 {Math.round(playbookSteps.reduce((a, s) => a + s.durationMs, 0) * 100) / 100} ms
+                      </span>
+                    </div>
+                    <div className="space-y-1">
+                      {playbookSteps.map((s, idx) => (
+                        <div key={idx} className="flex items-center justify-between gap-2 text-[10.5px]">
+                          <div className="min-w-0 truncate text-ink">
+                            <span className="font-semibold">{s.step}</span> · <span className="text-muted">{s.summary}</span>
+                          </div>
+                          <span className={`shrink-0 font-mono ${s.ok ? 'text-emerald-600' : 'text-rose-600'}`}>
+                            {s.durationMs}ms
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-muted">
@@ -441,8 +550,18 @@ export const ProtocolInspector: React.FC<ProtocolInspectorProps> = ({
 
                 {invocations.length > 0 && (
                   <div className="space-y-1.5">
-                    <div className="text-[11px] font-semibold uppercase tracking-wide text-muted">
-                      最近调用轨迹 ({invocations.length})
+                    <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-muted">
+                      <span>最近调用轨迹 ({invocations.length})</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          registry.clearHistory();
+                          setPlaybookSteps([]);
+                        }}
+                        className="text-[10px] font-medium normal-case text-faint hover:text-ink"
+                      >
+                        清空
+                      </button>
                     </div>
                     <div className="space-y-1">
                       {invocations.slice(0, 8).map((inv) => (

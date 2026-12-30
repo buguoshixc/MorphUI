@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
+  Command,
+  Copy,
   Cpu,
   Database,
   Download,
+  FileCode2,
   FileText,
   FileUp,
   Layers,
@@ -11,6 +14,7 @@ import {
   Moon,
   Plus,
   Redo2,
+  Search,
   Share2,
   Sparkles,
   Sun,
@@ -20,10 +24,11 @@ import {
   UploadCloud,
   Wand2,
 } from 'lucide-react';
-import type { ChartType, FilterOperator, MorphAppSpec, SurfaceNode } from '@shared/a2ui';
+import type { ChartType, FieldDef, FilterOperator, MorphAppSpec, SurfaceNode, ThemeAccent, ViewFilterDef } from '@shared/a2ui';
 import {
   FILTER_OPERATORS,
   deepClone,
+  defaultFieldValue,
   isNumericFieldType,
   isoNow,
   newSpecId,
@@ -39,14 +44,17 @@ import {
   buildFormulaEnv,
   buildVarsMap,
   generateMarkdownReport,
+  generateStandaloneHtmlReport,
   matchesViewFilter,
   resolveCollectionRecords,
   summarizeAppStateForAgent,
 } from '@shared/runtime';
 import { decodeSpecFromShareToken, encodeSpecToShareToken } from '@shared/shareCodec';
 import { A2UiSurface, SurfaceActions } from '@/components/A2UiSurface';
+import { CommandPalette } from '@/components/CommandPalette';
 import { HistorySnapshot, ProtocolInspector } from '@/components/ProtocolInspector';
 import { SettingsModal } from '@/components/SettingsModal';
+import { BlockBuilderModal, ColumnBuilderModal } from '@/components/VisualBuilders';
 import { streamMorph, streamSynthesize } from '@/services/aguiClient';
 import { getWebMcpRegistry } from '@/webmcp/modelContext';
 
@@ -101,6 +109,10 @@ export default function App() {
   const [streamBanner, setStreamBanner] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [blockBuilderOpen, setBlockBuilderOpen] = useState(false);
+  const [columnBuilderCollId, setColumnBuilderCollId] = useState<string | null>(null);
+  const [savedAppSearch, setSavedAppSearch] = useState('');
   const [webMcpToolCount, setWebMcpToolCount] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [fileDragActive, setFileDragActive] = useState(false);
@@ -222,7 +234,7 @@ export default function App() {
     [upsertSavedApp, showToast],
   );
 
-  // Global keyboard shortcuts: Ctrl/Cmd+Z (undo), Ctrl/Cmd+Shift+Z / Ctrl+Y (redo), Ctrl/Cmd+K (focus command bar)
+  // Global keyboard shortcuts: Ctrl/Cmd+K (Command Palette), Ctrl/Cmd+Z (undo), Ctrl/Cmd+Shift+Z / Ctrl+Y (redo)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
@@ -234,8 +246,7 @@ export default function App() {
 
       if (e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (activeSpecRef.current) morphInputRef.current?.focus();
-        else intentInputRef.current?.focus();
+        setCommandPaletteOpen((open) => !open);
         return;
       }
 
@@ -259,14 +270,24 @@ export default function App() {
 
   const mutateActiveSpec = useCallback(
     (mutator: (draft: MorphAppSpec) => void) => {
-      setActiveSpec((prev) => {
-        if (!prev) return prev;
-        const draft = deepClone(prev);
-        mutator(draft);
-        draft.updatedAt = isoNow();
-        upsertSavedApp(draft);
-        return draft;
-      });
+      const current = activeSpecRef.current;
+      if (!current) return;
+      const draft = deepClone(current);
+      mutator(draft);
+      draft.updatedAt = isoNow();
+      activeSpecRef.current = draft;
+      setActiveSpec(draft);
+      upsertSavedApp(draft);
+      // Keep current snapshot synchronized so slider/typing edits survive undo/redo roundtrips
+      const idx = snapshotIdxRef.current;
+      if (idx >= 0) {
+        setSnapshots((snaps) => {
+          if (!snaps[idx]) return snaps;
+          const copy = [...snaps];
+          copy[idx] = { ...copy[idx], spec: deepClone(draft) };
+          return copy;
+        });
+      }
     },
     [upsertSavedApp],
   );
@@ -285,6 +306,52 @@ export default function App() {
     [pushSnapshot],
   );
 
+  const handleAddBlock = useCallback(
+    (block: SurfaceNode, position: 'top' | 'bottom' = 'bottom') => {
+      applyStructuralChange(`添加区块：${block.title ?? block.type}`, (draft) => {
+        if (position === 'top') draft.surface.unshift(block);
+        else draft.surface.push(block);
+      });
+      showToast(`已添加区块「${block.title ?? block.type}」`);
+    },
+    [applyStructuralChange, showToast],
+  );
+
+  const handleAddColumn = useCallback(
+    (collectionId: string, field: FieldDef) => {
+      applyStructuralChange(`新增列：${field.label}`, (draft) => {
+        const coll = draft.collections.find((c) => c.id === collectionId);
+        if (!coll || coll.dynamic) return;
+        coll.fields.push(field);
+        if (!field.computedFormula) {
+          const defVal = defaultFieldValue(field);
+          for (const rec of coll.records) {
+            rec[field.id] = defVal;
+          }
+        }
+        for (const node of draft.surface) {
+          if (node.type === 'data-table' && node.collectionId === collectionId && node.visibleFields) {
+            if (!node.visibleFields.includes(field.id)) node.visibleFields.push(field.id);
+          }
+          if (node.type === 'quick-add' && node.collectionId === collectionId && node.fields && !field.computedFormula) {
+            if (!node.fields.includes(field.id)) node.fields.push(field.id);
+          }
+        }
+      });
+      showToast(`已新增列「${field.label}」`);
+    },
+    [applyStructuralChange, showToast],
+  );
+
+  const handleChangeThemeAccent = useCallback(
+    (accent: ThemeAccent) => {
+      applyStructuralChange(`切换主题强调色为 ${accent}`, (draft) => {
+        draft.themeAccent = accent;
+      });
+    },
+    [applyStructuralChange],
+  );
+
   const surfaceActions = useMemo<SurfaceActions>(
     () => ({
       onUpdateVariable: (varId, value) => {
@@ -294,7 +361,7 @@ export default function App() {
         });
       },
       onAddRecord: (collectionId, record) => {
-        mutateActiveSpec((draft) => {
+        applyStructuralChange('新增数据记录', (draft) => {
           const coll = draft.collections.find((c) => c.id === collectionId);
           if (!coll || coll.dynamic) return;
           const normalized = normalizeRecordForCollection(coll, record, newSpecId('row'));
@@ -311,10 +378,30 @@ export default function App() {
         });
       },
       onDeleteRecord: (collectionId, recordId) => {
-        mutateActiveSpec((draft) => {
+        applyStructuralChange('删除数据记录', (draft) => {
           const coll = draft.collections.find((c) => c.id === collectionId);
           if (!coll || coll.dynamic) return;
           coll.records = coll.records.filter((r) => r.id !== recordId);
+        });
+      },
+      onDuplicateRecord: (collectionId, recordId) => {
+        applyStructuralChange('复制数据记录', (draft) => {
+          const coll = draft.collections.find((c) => c.id === collectionId);
+          if (!coll || coll.dynamic) return;
+          const idx = coll.records.findIndex((r) => r.id === recordId);
+          if (idx < 0) return;
+          const clone = deepClone(coll.records[idx]);
+          clone.id = newSpecId('row');
+          const firstText = coll.fields.find((f) => f.type === 'text' && !f.computedFormula);
+          if (firstText && typeof clone[firstText.id] === 'string') {
+            clone[firstText.id] = `${clone[firstText.id]} (副本)`;
+          }
+          coll.records.splice(idx + 1, 0, clone);
+        });
+      },
+      onSetFilter: (filter: ViewFilterDef) => {
+        applyStructuralChange(`交叉筛选：${filter.label ?? `${filter.field} = ${String(filter.value)}`}`, (draft) => {
+          draft.filter = filter;
         });
       },
       onClearFilter: () => {
@@ -343,8 +430,30 @@ export default function App() {
           const node = draft.surface.find((n) => n.id === nodeId);
           if (node && node.type === 'chart') {
             node.chartType = chartType;
+            if (chartType === 'scatter' && node.collectionId) {
+              const coll = draft.collections.find((c) => c.id === node.collectionId);
+              const nums = coll?.fields.filter((f) => isNumericFieldType(f.type)) ?? [];
+              if (nums.length >= 2) {
+                node.xField = node.xField ?? nums[0].id;
+                node.yField = node.yField ?? nums[1].id;
+                node.xLabel = node.xLabel ?? nums[0].label;
+                node.yLabel = node.yLabel ?? nums[1].label;
+                node.showQuadrants = true;
+              }
+            }
           }
         });
+      },
+      onToggleChartStacked: (nodeId) => {
+        applyStructuralChange('切换柱状图堆叠模式', (draft) => {
+          const node = draft.surface.find((n) => n.id === nodeId);
+          if (node && node.type === 'chart') {
+            node.stacked = !node.stacked;
+          }
+        });
+      },
+      onOpenColumnBuilder: (collectionId) => {
+        setColumnBuilderCollId(collectionId);
       },
       onSwitchCollectionView: (nodeId, targetType) => {
         applyStructuralChange(
@@ -470,7 +579,7 @@ export default function App() {
     [llmConfig, pushSnapshot, showToast],
   );
 
-  // Sync all 9 W3C WebMCP tools into `document.modelContext` whenever an app is active
+  // Sync all 11 W3C WebMCP tools into `document.modelContext` whenever an app is active
   useEffect(() => {
     if (!activeSpec) return;
     const toolNames = [
@@ -482,6 +591,8 @@ export default function App() {
       'morphui_filter_app',
       'morphui_evaluate_formula',
       'morphui_undo_redo',
+      'morphui_bulk_mutate',
+      'morphui_add_block',
       'morphui_morph_app',
     ];
 
@@ -731,6 +842,92 @@ export default function App() {
     });
 
     void registry.registerTool({
+      name: 'morphui_bulk_mutate',
+      title: '批量增删改记录',
+      description: `原子批量插入、更新或删除「${activeSpec.title}」中的多条记录`,
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          collectionId: { type: 'string', ...(collIds.length ? { enum: collIds } : {}) },
+          operations: { type: 'array' },
+        },
+        required: ['operations'],
+      },
+      execute: ({ collectionId, operations }) => {
+        const cur = activeSpecRef.current;
+        if (!cur) throw new Error('当前无激活微应用');
+        const targetColl = collectionId
+          ? cur.collections.find((c) => c.id === collectionId)
+          : cur.collections.find((c) => !c.dynamic);
+        if (!targetColl || targetColl.dynamic) throw new Error('未找到可批量修改的数据集合');
+        if (!Array.isArray(operations) || !operations.length) throw new Error('operations 必须为非空数组');
+
+        let added = 0;
+        let updated = 0;
+        let deleted = 0;
+        applyStructuralChange(`WebMCP 批量变更 (${operations.length} 项)`, (draft) => {
+          const coll = draft.collections.find((c) => c.id === targetColl.id);
+          if (!coll) return;
+          for (const item of operations) {
+            if (!item || typeof item !== 'object') continue;
+            if (item.op === 'add' && item.record && typeof item.record === 'object') {
+              const normalized = normalizeRecordForCollection(coll, item.record, newSpecId('row'));
+              coll.records.push(normalized);
+              added += 1;
+            } else if (item.op === 'update' && typeof item.recordId === 'string' && item.patch && typeof item.patch === 'object') {
+              const rec = coll.records.find((r) => r.id === item.recordId);
+              if (rec) {
+                Object.assign(rec, item.patch);
+                updated += 1;
+              }
+            } else if (item.op === 'delete' && typeof item.recordId === 'string') {
+              const before = coll.records.length;
+              coll.records = coll.records.filter((r) => r.id !== item.recordId);
+              if (coll.records.length < before) deleted += 1;
+            }
+          }
+        });
+        return { ok: true, collectionId: targetColl.id, added, updated, deleted };
+      },
+    });
+
+    void registry.registerTool({
+      name: 'morphui_add_block',
+      title: '动态添加 A2UI 区块',
+      description: `向「${activeSpec.title}」画布动态插入受控 A2UI 组件区块`,
+      annotations: { readOnlyHint: false },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          block: { type: 'object' },
+          position: { type: 'string', enum: ['top', 'bottom'] },
+        },
+        required: ['block'],
+      },
+      execute: ({ block, position = 'bottom' }) => {
+        const cur = activeSpecRef.current;
+        if (!cur) throw new Error('当前无激活微应用');
+        if (!block || typeof block !== 'object') throw new Error('block 必须为有效的 A2UI 节点对象');
+        const beforeLen = cur.surface.length;
+        const blockId = typeof block.id === 'string' && block.id.trim() ? block.id.trim() : newSpecId(String(block.type ?? 'block'));
+        const candidate = { ...block, id: blockId } as SurfaceNode;
+        const testDraft = deepClone(cur);
+        if (position === 'top') testDraft.surface.unshift(candidate);
+        else testDraft.surface.push(candidate);
+        const validated = validateAndNormalizeAppSpec(testDraft);
+        if (validated.surface.length <= beforeLen) {
+          throw new Error(`A2UI 区块校验未通过：请检查 type("${String(block.type)}") 与引用字段是否有效`);
+        }
+        applyStructuralChange(`WebMCP 添加区块：${String(block.title ?? block.type)}`, (draft) => {
+          if (position === 'top') draft.surface.unshift(candidate);
+          else draft.surface.push(candidate);
+        });
+        return { ok: true, addedBlockId: blockId, totalBlocks: validated.surface.length };
+      },
+    });
+
+    void registry.registerTool({
       name: 'morphui_morph_app',
       title: '自然语言原位重塑界面',
       description: `通过自然语言指令原位重塑「${activeSpec.title}」`,
@@ -777,6 +974,19 @@ export default function App() {
     a.click();
     URL.revokeObjectURL(url);
     showToast('已导出 Markdown 分析报告 (.md)');
+  };
+
+  const handleExportHtml = () => {
+    if (!activeSpec) return;
+    const html = generateStandaloneHtmlReport(activeSpec);
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeSpec.title || activeSpec.id}.html`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('已导出离线单文件 HTML 报告（可直接打印为 PDF）');
   };
 
   const handleCopyShareLink = async () => {
@@ -832,6 +1042,16 @@ export default function App() {
     pushSnapshot(deepClone(app), `打开已保存微应用：${app.title}`, true);
   };
 
+  const handleDuplicateSavedApp = (app: MorphAppSpec) => {
+    const copy = deepClone(app);
+    copy.id = newSpecId(app.domain);
+    copy.title = `${app.title} (副本)`;
+    copy.createdAt = isoNow();
+    copy.updatedAt = isoNow();
+    setSavedApps((prev) => [copy, ...prev].slice(0, 20));
+    showToast(`已复制微应用「${copy.title}」`);
+  };
+
   const handleDeleteSavedApp = (id: string) => {
     setSavedApps((prev) => prev.filter((a) => a.id !== id));
     if (activeSpec?.id === id) {
@@ -840,6 +1060,14 @@ export default function App() {
       setSnapshotIdx(-1);
     }
   };
+
+  const filteredSavedApps = useMemo(() => {
+    const q = savedAppSearch.trim().toLowerCase();
+    if (!q) return savedApps;
+    return savedApps.filter(
+      (a) => a.title.toLowerCase().includes(q) || a.domain.toLowerCase().includes(q) || a.subtitle.toLowerCase().includes(q),
+    );
+  }, [savedApps, savedAppSearch]);
 
   return (
     <div
@@ -950,11 +1178,19 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={handleExportHtml}
+                title="导出离线单文件 HTML 报告（可打印 PDF）"
+                className="hidden items-center gap-1 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-muted hover:border-accent hover:text-accent xl:inline-flex"
+              >
+                <FileCode2 className="h-3.5 w-3.5" /> HTML
+              </button>
+              <button
+                type="button"
                 onClick={handleExportMarkdown}
                 title="导出 Markdown 分析报告 (.md)"
-                className="hidden items-center gap-1 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-muted hover:text-ink xl:inline-flex"
+                className="hidden items-center gap-1 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs font-medium text-muted hover:text-ink 2xl:inline-flex"
               >
-                <FileText className="h-3.5 w-3.5" /> 报告
+                <FileText className="h-3.5 w-3.5" /> MD
               </button>
               <button
                 type="button"
@@ -966,6 +1202,16 @@ export default function App() {
               </button>
             </>
           )}
+
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            title="打开全局命令面板 (Ctrl+K)"
+            className="inline-flex items-center gap-1 rounded-lg border border-line bg-panel-2/60 px-2 py-1.5 font-mono text-[11px] font-medium text-muted hover:border-accent hover:text-accent"
+          >
+            <Command className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Ctrl+K</span>
+          </button>
 
           <input
             ref={fileInputRef}
@@ -1051,7 +1297,7 @@ export default function App() {
                 <div className="space-y-3 text-center">
                   <div className="inline-flex items-center gap-2 rounded-full border border-accent/25 bg-accent/10 px-3 py-1 text-[11px] font-semibold text-accent">
                     <Sparkles className="h-3.5 w-3.5" />
-                    2028 下一代软件范式 · 可塑生成式微应用引擎 v2.0
+                    2028 下一代软件范式 · 可塑生成式微应用引擎 v3.0
                   </div>
                   <h1 className="text-3xl font-extrabold tracking-tight text-ink sm:text-4xl">
                     说清你的意图，或拖入原始数据
@@ -1060,8 +1306,8 @@ export default function App() {
                   </h1>
                   <p className="mx-auto max-w-2xl text-sm text-muted">
                     告别僵化的聊天文字墙与笨重软件。MorphUI 基于 <span className="font-mono text-ink">A2UI</span>{' '}
-                    声明式组件树、<span className="font-mono text-ink">AG-UI</span> 流式事件协议与{' '}
-                    <span className="font-mono text-ink">W3C WebMCP</span>，让每个临时任务都在秒级拥有实时滑块、公式 KPI、图表、拖拽看板与进度追踪，并原生暴露 9 个工具给浏览器智能体调用。
+                    12 类声明式组件树、<span className="font-mono text-ink">AG-UI</span> 流式事件协议与{' '}
+                    <span className="font-mono text-ink">W3C WebMCP</span>，让每个临时任务都在秒级拥有实时滑块、条件公式 KPI、二维象限图、甘特时间轴、透视汇总与交叉筛选，并原生暴露 11 个带 Schema 校验的工具给浏览器智能体调用。
                   </p>
                 </div>
 
@@ -1167,11 +1413,25 @@ export default function App() {
                 {/* Saved Apps */}
                 {savedApps.length > 0 && (
                   <div className="space-y-3">
-                    <div className="text-xs font-semibold uppercase tracking-wider text-muted">
-                      本地已保存微应用 ({savedApps.length})
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-semibold uppercase tracking-wider text-muted">
+                        本地已保存微应用 ({filteredSavedApps.length}/{savedApps.length})
+                      </div>
+                      {savedApps.length >= 3 && (
+                        <div className="relative">
+                          <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-faint" />
+                          <input
+                            type="text"
+                            value={savedAppSearch}
+                            onChange={(e) => setSavedAppSearch(e.target.value)}
+                            placeholder="搜索已保存微应用..."
+                            className="w-48 rounded-lg border border-line bg-panel py-1 pl-8 pr-2.5 text-xs text-ink placeholder:text-faint focus:border-accent focus:outline-none"
+                          />
+                        </div>
+                      )}
                     </div>
                     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                      {savedApps.map((app) => (
+                      {filteredSavedApps.map((app) => (
                         <div
                           key={app.id}
                           className="flex items-center justify-between rounded-xl border border-line bg-panel px-4 py-3 shadow-card"
@@ -1186,14 +1446,24 @@ export default function App() {
                               v{app.version} · {app.surface.length} 区块 · {new Date(app.updatedAt).toLocaleString()}
                             </div>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteSavedApp(app.id)}
-                            title="移除"
-                            className="ml-2 rounded p-1.5 text-faint hover:bg-rose-500/10 hover:text-rose-600"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                          <div className="ml-2 flex items-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => handleDuplicateSavedApp(app)}
+                              title="复制微应用"
+                              className="rounded p-1.5 text-faint hover:bg-accent/10 hover:text-accent"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSavedApp(app.id)}
+                              title="移除"
+                              className="rounded p-1.5 text-faint hover:bg-rose-500/10 hover:text-rose-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -1208,7 +1478,7 @@ export default function App() {
                 <div className="mx-auto max-w-5xl space-y-5">
                   {/* Live App Header */}
                   <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-4">
-                    <div>
+                    <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <h1 className="text-xl font-extrabold tracking-tight text-ink sm:text-2xl">{activeSpec.title}</h1>
                         <span className="rounded-full border border-accent/25 bg-accent/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-accent">
@@ -1219,6 +1489,44 @@ export default function App() {
                         </span>
                       </div>
                       {activeSpec.subtitle && <p className="mt-1 text-xs text-muted">{activeSpec.subtitle}</p>}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {/* 6-Dot Instant Theme Accent Switcher */}
+                      <div
+                        className="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel px-2.5 py-1.5"
+                        title="切换微应用主题强调色"
+                      >
+                        {(
+                          [
+                            ['emerald', '#059669'],
+                            ['cobalt', '#2563eb'],
+                            ['violet', '#7c3aed'],
+                            ['amber', '#d97706'],
+                            ['rose', '#e11d48'],
+                            ['slate', '#475569'],
+                          ] as Array<[ThemeAccent, string]>
+                        ).map(([acc, hex]) => (
+                          <button
+                            key={acc}
+                            type="button"
+                            onClick={() => acc !== activeSpec.themeAccent && handleChangeThemeAccent(acc)}
+                            aria-label={`切换主题色 ${acc}`}
+                            className={`h-3.5 w-3.5 rounded-full transition-transform ${
+                              activeSpec.themeAccent === acc
+                                ? 'scale-125 ring-2 ring-ink/60 ring-offset-1 ring-offset-panel'
+                                : 'opacity-70 hover:scale-110 hover:opacity-100'
+                            }`}
+                            style={{ backgroundColor: hex }}
+                          />
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setBlockBuilderOpen(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-accent/35 bg-accent/10 px-3 py-1.5 text-xs font-semibold text-accent transition-colors hover:bg-accent hover:text-accent-ink"
+                      >
+                        <Plus className="h-3.5 w-3.5" /> 添加区块
+                      </button>
                     </div>
                   </div>
 
@@ -1301,6 +1609,46 @@ export default function App() {
           }}
         />
       </div>
+
+      {/* Visual Block & Column Builders + Global Command Palette */}
+      <BlockBuilderModal
+        open={blockBuilderOpen}
+        spec={activeSpec}
+        onClose={() => setBlockBuilderOpen(false)}
+        onAddBlock={handleAddBlock}
+      />
+
+      <ColumnBuilderModal
+        open={Boolean(columnBuilderCollId)}
+        spec={activeSpec}
+        collectionId={columnBuilderCollId}
+        onClose={() => setColumnBuilderCollId(null)}
+        onAddColumn={handleAddColumn}
+      />
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        activeSpec={activeSpec}
+        savedApps={savedApps}
+        dark={dark}
+        onToggleDark={() => setDark((d) => !d)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onToggleInspector={() => setInspectorOpen((o) => !o)}
+        onOpenBlockBuilder={() => setBlockBuilderOpen(true)}
+        onOpenColumnBuilder={() => {
+          const firstEditable = activeSpec?.collections.find((c) => !c.dynamic);
+          if (firstEditable) setColumnBuilderCollId(firstEditable.id);
+        }}
+        onSynthesizeScenario={(intent, rawData) => void handleSynthesize(intent, rawData ?? '')}
+        onOpenSavedApp={handleOpenSavedApp}
+        onMorph={(instruction) => void handleMorph(instruction)}
+        onChangeThemeAccent={handleChangeThemeAccent}
+        onCopyShareLink={() => void handleCopyShareLink()}
+        onExportHtml={handleExportHtml}
+        onExportMarkdown={handleExportMarkdown}
+        onExportSpec={handleExportSpec}
+      />
 
       {/* Settings Modal */}
       <SettingsModal

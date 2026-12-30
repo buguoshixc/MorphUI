@@ -33,6 +33,46 @@ export interface ModelContextLike {
   unregisterTool: (name: string) => Promise<void> | void;
 }
 
+export function validateArgsAgainstSchema(
+  schema: Record<string, unknown> | undefined,
+  args: Record<string, any>,
+): string | null {
+  if (!schema || typeof schema !== 'object') return null;
+  const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+  for (const key of required) {
+    if (args[key] === undefined || args[key] === null) {
+      return `Schema validation failed: missing required parameter "${key}"`;
+    }
+  }
+  const props = (schema.properties && typeof schema.properties === 'object'
+    ? schema.properties
+    : {}) as Record<string, Record<string, unknown>>;
+  for (const [key, propSchema] of Object.entries(props)) {
+    if (args[key] === undefined) continue;
+    const val = args[key];
+    const expectedType = propSchema?.type;
+    if (expectedType === 'string' && typeof val !== 'string') {
+      return `Schema validation failed: parameter "${key}" must be a string`;
+    }
+    if (expectedType === 'number' && (typeof val !== 'number' || !Number.isFinite(val))) {
+      return `Schema validation failed: parameter "${key}" must be a finite number`;
+    }
+    if (expectedType === 'boolean' && typeof val !== 'boolean') {
+      return `Schema validation failed: parameter "${key}" must be a boolean`;
+    }
+    if (expectedType === 'array' && !Array.isArray(val)) {
+      return `Schema validation failed: parameter "${key}" must be an array`;
+    }
+    if (expectedType === 'object' && (!val || typeof val !== 'object' || Array.isArray(val))) {
+      return `Schema validation failed: parameter "${key}" must be an object`;
+    }
+    if (Array.isArray(propSchema?.enum) && propSchema.enum.length > 0 && !propSchema.enum.includes(val)) {
+      return `Schema validation failed: parameter "${key}" must be one of [${propSchema.enum.join(', ')}]`;
+    }
+  }
+  return null;
+}
+
 export class WebMcpRegistry {
   private tools = new Map<string, ModelContextTool>();
   private listeners = new Set<() => void>();
@@ -103,6 +143,11 @@ export class WebMcpRegistry {
     return this.history;
   }
 
+  clearHistory(): void {
+    this.history = [];
+    this.emit();
+  }
+
   async invokeTool(name: string, args: Record<string, any> = {}): Promise<WebMcpInvocationRecord> {
     const tool = this.tools.get(name);
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -116,24 +161,42 @@ export class WebMcpRegistry {
         durationMs: 0,
         timestamp: new Date().toISOString(),
       };
-      this.history = [rec, ...this.history].slice(0, 40);
+      this.history = [rec, ...this.history].slice(0, 60);
+      this.emit();
+      return rec;
+    }
+
+    const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+    const schemaError = validateArgsAgainstSchema(tool.inputSchema, safeArgs);
+    if (schemaError) {
+      const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const rec: WebMcpInvocationRecord = {
+        id: `inv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        toolName: name,
+        args: safeArgs,
+        ok: false,
+        error: schemaError,
+        durationMs: Math.max(0.01, Math.round((t1 - t0) * 100) / 100),
+        timestamp: new Date().toISOString(),
+      };
+      this.history = [rec, ...this.history].slice(0, 60);
       this.emit();
       return rec;
     }
 
     try {
-      const result = await tool.execute(args ?? {});
+      const result = await tool.execute(safeArgs);
       const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const rec: WebMcpInvocationRecord = {
         id: `inv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         toolName: name,
-        args,
+        args: safeArgs,
         ok: true,
         result,
         durationMs: Math.max(0.01, Math.round((t1 - t0) * 100) / 100),
         timestamp: new Date().toISOString(),
       };
-      this.history = [rec, ...this.history].slice(0, 40);
+      this.history = [rec, ...this.history].slice(0, 60);
       this.emit();
       return rec;
     } catch (err) {
@@ -141,13 +204,13 @@ export class WebMcpRegistry {
       const rec: WebMcpInvocationRecord = {
         id: `inv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
         toolName: name,
-        args,
+        args: safeArgs,
         ok: false,
         error: err instanceof Error ? err.message : String(err),
         durationMs: Math.max(0.01, Math.round((t1 - t0) * 100) / 100),
         timestamp: new Date().toISOString(),
       };
-      this.history = [rec, ...this.history].slice(0, 40);
+      this.history = [rec, ...this.history].slice(0, 60);
       this.emit();
       return rec;
     }
