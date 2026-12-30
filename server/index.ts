@@ -18,6 +18,7 @@ import { isoNow, newSpecId, validateAndNormalizeAppSpec } from '../shared/a2ui';
 import { AgUiEvent, EngineMode, buildWebMcpContracts, encodeSseEvent } from '../shared/agui';
 import { morphAppLocally, synthesizeAppLocally } from '../shared/compiler';
 import { LlmConfig, morphWithLlm, synthesizeWithLlm, testLlmConnection, validateLlmBaseUrl } from '../shared/llmAdapter';
+import { generateStandaloneHtmlReport } from '../shared/runtime';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,12 +37,18 @@ function isUsableLlmConfig(raw: unknown): raw is LlmConfig {
 export function createApp() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
+      version: '3.0.0',
       service: 'morphui-ag-ui-server',
-      protocols: ['A2UI-1.0', 'AG-UI-SSE', 'W3C-WebMCP'],
+      protocols: ['A2UI-1.0', 'AG-UI-SSE', 'W3C-WebMCP-11'],
       timestamp: isoNow(),
     });
   });
@@ -78,6 +85,18 @@ export function createApp() {
       spec,
       tools: buildWebMcpContracts(spec),
     });
+  });
+
+  app.post('/api/export/html', (req, res) => {
+    const rawSpec = req.body?.spec;
+    if (!rawSpec || typeof rawSpec !== 'object') {
+      res.status(400).json({ ok: false, error: '请提供待导出的 A2UI spec 对象' });
+      return;
+    }
+    const spec = validateAndNormalizeAppSpec(rawSpec);
+    const html = generateStandaloneHtmlReport(spec);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(html);
   });
 
   app.post('/api/ag-ui/synthesize', async (req, res) => {

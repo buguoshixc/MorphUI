@@ -94,6 +94,20 @@ export const STARTER_SCENARIOS: StarterScenario[] = [
     description: '预算上限滑块联动超支预警、已执行/待审批分类合计与环形占比分析，支持随手记一笔。',
     intent: '创建一个团队产品发布会活动预算与支出明细台账',
   },
+  {
+    id: 'roadmap-timeline',
+    badge: '甘特时间轴',
+    title: '产品发布路线图与甘特排期',
+    description: '可视化里程碑甘特时间轴、按负责人分组透视汇总、点击联动筛选与进度实时跟踪。',
+    intent: '创建一个 Q2 产品发布路线图与里程碑甘特时间轴排期表，包含负责人分组汇总和进度追踪',
+  },
+  {
+    id: 'ai-benchmark-quadrant',
+    badge: '二维象限评测',
+    title: 'AI 模型性价比二维象限评测',
+    description: '二维散点象限图直观定位高质低价区，融合“成本/延迟越低越优”反向决策矩阵与分层透视。',
+    intent: '做一个主流 AI 大模型成本、延迟与质量评分的二维象限对比评测台',
+  },
 ];
 
 /* ------------------------------------------------------------------ */
@@ -1108,8 +1122,247 @@ function buildBudgetSpec(intent: string): MorphAppSpec {
       '只看 审批状态=待审批',
       '加一个环形占比图',
       '按 实际支出 降序',
-      '切换成看板视图',
+      '按 费用类别 分组汇总',
       '换成绿色主题',
+    ],
+  });
+}
+
+function buildRoadmapTimelineSpec(intent: string): MorphAppSpec {
+  const title = intent.trim().length <= 36 ? intent.trim() : 'Q2 产品发布路线图与甘特排期';
+  const today = new Date();
+  const addDays = (offset: number) => {
+    const d = new Date(today.getTime() + offset * 86_400_000);
+    return d.toISOString().slice(0, 10);
+  };
+
+  return validateAndNormalizeAppSpec({
+    id: newSpecId('roadmap'),
+    version: 1,
+    title,
+    subtitle: '可视化甘特时间轴 + 负责人分组透视汇总；点击分组或图表即可联动全局交叉筛选',
+    domain: 'planning',
+    themeAccent: 'cobalt',
+    variables: [
+      { id: 'min_progress', label: '健康进度线', type: 'number', value: 60, min: 0, max: 100, step: 5, unit: '%' },
+    ],
+    collections: [
+      {
+        id: 'milestones',
+        name: '发布里程碑',
+        fields: [
+          { id: 'title', label: '里程碑事项', type: 'text' },
+          { id: 'phase', label: '阶段', type: 'tag', options: ['需求设计', '核心开发', '联调测试', '灰度上线'] },
+          { id: 'owner', label: '负责人', type: 'tag', options: ['林岚', '陈默', '周行', '苏瑶'] },
+          { id: 'start_date', label: '开始日期', type: 'date' },
+          { id: 'end_date', label: '结束日期', type: 'date' },
+          { id: 'days', label: '工期(天)', type: 'number', computedFormula: 'MAX_VAL(1, DAYS_BETWEEN(row.start_date, row.end_date) + 1)' },
+          { id: 'progress', label: '完成度', type: 'percent' },
+          { id: 'status', label: '状态', type: 'status', options: ['未开始', '进行中', '风险阻塞', '已完成'] },
+        ],
+        records: [
+          { id: 'm1', title: 'A2UI v3.0 协议规格与交互原型定稿', phase: '需求设计', owner: '林岚', start_date: addDays(-10), end_date: addDays(-4), progress: 100, status: '已完成' },
+          { id: 'm2', title: '安全公式引擎条件聚合与日期函数扩展', phase: '核心开发', owner: '陈默', start_date: addDays(-5), end_date: addDays(1), progress: 92, status: '进行中' },
+          { id: 'm3', title: '二维象限图、面积图与全图表交叉筛选', phase: '核心开发', owner: '周行', start_date: addDays(-2), end_date: addDays(6), progress: 65, status: '进行中' },
+          { id: 'm4', title: 'WebMCP 11 工具 Schema 校验与智能体演练', phase: '核心开发', owner: '陈默', start_date: addDays(2), end_date: addDays(10), progress: 40, status: '风险阻塞' },
+          { id: 'm5', title: '端到端自动化回归测试与性能基准验证', phase: '联调测试', owner: '苏瑶', start_date: addDays(8), end_date: addDays(15), progress: 20, status: '未开始' },
+          { id: 'm6', title: '灰度发布、文档更新与用户引导上线', phase: '灰度上线', owner: '林岚', start_date: addDays(14), end_date: addDays(20), progress: 0, status: '未开始' },
+        ],
+      },
+    ],
+    highlights: [
+      { id: 'hl_risk', collectionId: 'milestones', field: 'status', operator: '==', value: '风险阻塞', tone: 'danger', label: '存在延期风险' },
+      { id: 'hl_prog_low', collectionId: 'milestones', field: 'progress', operator: '<', varRef: 'min_progress', tone: 'warning', label: '低于健康进度线' },
+    ],
+    surface: [
+      {
+        id: 'kpi_rm',
+        type: 'kpi-row',
+        items: [
+          { label: '里程碑总数', formula: 'COUNT(milestones)', format: 'number', unit: '项', tone: 'accent' },
+          { label: '平均完成度', formula: 'AVG(milestones, progress)', format: 'percent', tone: 'info' },
+          { label: '风险阻塞项', formula: 'COUNT_WHERE(milestones, status, "风险阻塞")', format: 'number', unit: '项', tone: 'danger' },
+          { label: '总规划人日', formula: 'SUM(milestones, days)', format: 'number', unit: '天', tone: 'success' },
+        ],
+      },
+      {
+        id: 'tl_rm',
+        type: 'timeline',
+        title: '甘特时间轴（自动标注今日线与工期）',
+        collectionId: 'milestones',
+        labelField: 'title',
+        startField: 'start_date',
+        endField: 'end_date',
+        statusField: 'status',
+        ownerField: 'owner',
+        progressField: 'progress',
+      },
+      {
+        id: 'pivot_rm',
+        type: 'pivot-summary',
+        title: '按负责人分组负载透视（点击行联动筛选）',
+        collectionId: 'milestones',
+        groupField: 'owner',
+        valueField: 'days',
+        aggregate: 'sum',
+      },
+      {
+        id: 'ctrl_rm',
+        type: 'controls',
+        title: '进度健康基线调节',
+        variableIds: ['min_progress'],
+        columns: 1,
+      },
+      {
+        id: 'table_rm',
+        type: 'data-table',
+        title: '里程碑排期明细表',
+        collectionId: 'milestones',
+        sortable: true,
+        filterable: true,
+        editable: true,
+        exportable: true,
+      },
+      {
+        id: 'add_rm',
+        type: 'quick-add',
+        title: '新增排期里程碑',
+        collectionId: 'milestones',
+        submitLabel: '加入路线图',
+      },
+    ],
+    suggestedMorphs: [
+      '切换成看板视图',
+      '只看 风险阻塞',
+      '按 阶段 分组汇总',
+      '加一个面积图',
+      '换成紫色主题',
+    ],
+  });
+}
+
+function buildAiBenchmarkQuadrantSpec(intent: string): MorphAppSpec {
+  const title = intent.trim().length <= 36 ? intent.trim() : 'AI 模型性价比二维象限评测';
+  return validateAndNormalizeAppSpec({
+    id: newSpecId('benchmark'),
+    version: 1,
+    title,
+    subtitle: '二维散点象限图（成本 vs 综合质量）+ 反向权重决策矩阵（成本与延迟越低越优）',
+    domain: 'decision',
+    themeAccent: 'violet',
+    variables: [
+      { id: 'w_quality', label: '综合质量权重', type: 'number', value: 45, min: 0, max: 100, step: 5, unit: '%' },
+      { id: 'w_cost', label: '低成本权重 (↓优)', type: 'number', value: 30, min: 0, max: 100, step: 5, unit: '%' },
+      { id: 'w_latency', label: '低延迟权重 (↓优)', type: 'number', value: 25, min: 0, max: 100, step: 5, unit: '%' },
+      { id: 'cost_cap', label: '百万 Token 成本上限', type: 'number', value: 5, min: 0.5, max: 25, step: 0.5, unit: 'USD' },
+    ],
+    collections: [
+      {
+        id: 'models',
+        name: '候选模型评测集',
+        fields: [
+          { id: 'model', label: '模型名称', type: 'text' },
+          { id: 'tier', label: '定位层级', type: 'tag', options: ['旗舰推理', '均衡主力', '极速轻量'] },
+          { id: 'cost_per_m', label: '综合成本($/1M)', type: 'currency' },
+          { id: 'quality', label: '综合能力分', type: 'number' },
+          { id: 'ttft_ms', label: '首字延迟(ms)', type: 'number' },
+          { id: 'tps', label: '吞吐(tok/s)', type: 'number' },
+          { id: 'value_index', label: '性价比指数', type: 'number', computedFormula: 'ROUND(row.quality / MAX_VAL(0.4, row.cost_per_m), 1)' },
+        ],
+        records: [
+          { id: 'ai_1', model: 'Gemini 2.5 Flash', tier: '极速轻量', cost_per_m: 0.6, quality: 87, ttft_ms: 280, tps: 165 },
+          { id: 'ai_2', model: 'DeepSeek V3.2', tier: '均衡主力', cost_per_m: 0.85, quality: 90, ttft_ms: 420, tps: 98 },
+          { id: 'ai_3', model: 'GPT-5 Mini', tier: '均衡主力', cost_per_m: 1.8, quality: 91, ttft_ms: 360, tps: 132 },
+          { id: 'ai_4', model: 'Claude Sonnet 4', tier: '旗舰推理', cost_per_m: 7.5, quality: 95, ttft_ms: 680, tps: 76 },
+          { id: 'ai_5', model: 'Gemini 2.5 Pro', tier: '旗舰推理', cost_per_m: 4.2, quality: 96, ttft_ms: 590, tps: 88 },
+          { id: 'ai_6', model: 'Qwen3-32B Local', tier: '极速轻量', cost_per_m: 0.25, quality: 83, ttft_ms: 210, tps: 145 },
+        ],
+      },
+    ],
+    highlights: [
+      { id: 'hl_cost', collectionId: 'models', field: 'cost_per_m', operator: '>', varRef: 'cost_cap', tone: 'danger', label: '超出成本预算上限' },
+      { id: 'hl_q', collectionId: 'models', field: 'quality', operator: '>=', value: 92, tone: 'success', label: '顶尖推理能力' },
+    ],
+    surface: [
+      {
+        id: 'kpi_ai',
+        type: 'kpi-row',
+        items: [
+          { label: '参评模型', formula: 'COUNT(models)', format: 'number', unit: '款', tone: 'accent' },
+          { label: '预算内均分', formula: 'AVG_IF(models, quality, cost_per_m, "<=", vars.cost_cap)', format: 'number', unit: '分', tone: 'success' },
+          { label: 'P90 首字延迟', formula: 'ROUND(PERCENTILE(models, ttft_ms, 90), 0)', format: 'number', unit: 'ms', tone: 'warning' },
+          { label: '最高性价比指数', formula: 'MAX(models, value_index)', format: 'number', tone: 'info' },
+        ],
+      },
+      {
+        id: 'ctrl_ai',
+        type: 'controls',
+        title: '选型偏好权重与预算约束',
+        variableIds: ['w_quality', 'w_cost', 'w_latency', 'cost_cap'],
+        columns: 2,
+      },
+      {
+        id: 'scatter_ai',
+        type: 'chart',
+        title: '性价比二维象限图（左上区 = 低成本高能力黄金区）',
+        subtitle: '气泡大小代表生成吞吐（tok/s），虚线为中位数象限分割线；点击气泡筛选该模型',
+        chartType: 'scatter',
+        collectionId: 'models',
+        categoryField: 'model',
+        xField: 'cost_per_m',
+        yField: 'quality',
+        sizeField: 'tps',
+        xLabel: '综合成本 ($/1M tokens)',
+        yLabel: '综合能力评分',
+        showQuadrants: true,
+        series: [{ id: 's_q', label: '综合能力分', source: 'field', field: 'quality', aggregate: 'sum' }],
+        height: 310,
+      },
+      {
+        id: 'matrix_ai',
+        type: 'decision-matrix',
+        title: '加权综合推荐排名（成本与延迟自动按“越低越优”评分）',
+        collectionId: 'models',
+        labelField: 'model',
+        criteria: [
+          { field: 'quality', label: '综合能力', weightVarId: 'w_quality', direction: 'higher' },
+          { field: 'cost_per_m', label: '调用成本', weightVarId: 'w_cost', direction: 'lower' },
+          { field: 'ttft_ms', label: '首字延迟', weightVarId: 'w_latency', direction: 'lower' },
+        ],
+      },
+      {
+        id: 'pivot_ai',
+        type: 'pivot-summary',
+        title: '按定位层级分组对比（点击行筛选）',
+        collectionId: 'models',
+        groupField: 'tier',
+        valueField: 'quality',
+        aggregate: 'avg',
+      },
+      {
+        id: 'table_ai',
+        type: 'data-table',
+        title: '模型评测参数明细表（支持原位编辑重算）',
+        collectionId: 'models',
+        sortable: true,
+        filterable: true,
+        editable: true,
+        exportable: true,
+      },
+      {
+        id: 'add_ai',
+        type: 'quick-add',
+        title: '录入新候选模型',
+        collectionId: 'models',
+        submitLabel: '加入评测',
+      },
+    ],
+    suggestedMorphs: [
+      '只看 定位层级=均衡主力',
+      '新增计算列 年化月耗 = 综合成本($/1M) * 50',
+      '按 性价比指数 降序',
+      '换成绿色主题',
+      '把首字延迟超过 500 的标红',
     ],
   });
 }
@@ -1235,6 +1488,18 @@ export function synthesizeAppLocally(intent: string, rawData?: string): {
   }
 
   const lower = intent.toLowerCase();
+  if (/象限|散点|大模型|ai\s*模型|llm|性价比评测|quadrant|scatter/i.test(lower)) {
+    return {
+      spec: buildAiBenchmarkQuadrantSpec(intent),
+      narration: '识别为「AI 模型性价比二维象限评测」意图，已生成二维散点象限图、反向权重决策矩阵（成本/延迟越低越优）与分层透视表。',
+    };
+  }
+  if (/路线图|甘特|时间轴|排期|里程碑|roadmap|gantt|timeline/i.test(lower)) {
+    return {
+      spec: buildRoadmapTimelineSpec(intent),
+      narration: '识别为「产品路线图与甘特时间轴」意图，已生成甘特时间轴、负责人负载透视汇总、工期公式列与风险高亮规则。',
+    };
+  }
   if (/offer|对比|比较|评分|权重|决策|选型|matrix|compare|decision|rubric|买房|买车/.test(lower)) {
     return {
       spec: buildDecisionSpec(intent),
@@ -1544,9 +1809,11 @@ function applySingleMorphClause(
   if (removeMatch && removeMatch[1]) {
     const target = removeMatch[1].trim();
     const blockMatchers: Array<[RegExp, SurfaceNode['type'], string]> = [
-      [/图表|柱状图|折线图|环形图|chart/i, 'chart', '图表'],
+      [/图表|柱状图|折线图|面积图|环形图|散点图|象限图|chart/i, 'chart', '图表'],
       [/看板|kanban/i, 'kanban', '看板'],
       [/卡片|card/i, 'card-grid', '卡片视图'],
+      [/透视|分组汇总|汇总表|pivot/i, 'pivot-summary', '分组透视汇总'],
+      [/时间轴|甘特|路线图|timeline|gantt/i, 'timeline', '甘特时间轴'],
       [/快速添加|快捷添加|新增表单|quick[\s-]?add/i, 'quick-add', '快速添加表单'],
       [/进度条|进度列表|progress/i, 'progress-list', '进度条列表'],
       [/提示|说明卡|callout/i, 'callout', '提示卡'],
@@ -1690,6 +1957,104 @@ function applySingleMorphClause(
     }
   }
 
+  // 9b. Bulk update matching records via NL (e.g. "把所有 待办 改为 进行中")
+  const bulkUpdateMatch = text.match(/(?:把所有|将所有|批量把|批量将)\s*[「"']?([^\s」"']+)[」"']?\s*(?:改为|改成|设为|更新为|变成)\s*[「"']?([^\s，,。；;」"']+)[」"']?/i);
+  if (bulkUpdateMatch && primaryColl && !primaryColl.dynamic) {
+    const oldVal = bulkUpdateMatch[1].trim();
+    const newVal = bulkUpdateMatch[2].trim();
+    let updatedCount = 0;
+    let targetFieldLabel = '';
+    for (const f of primaryColl.fields) {
+      if (f.computedFormula) continue;
+      const matches = primaryColl.records.filter((r) => String(r[f.id] ?? '').toLowerCase() === oldVal.toLowerCase());
+      if (matches.length) {
+        for (const r of matches) {
+          r[f.id] = newVal;
+          updatedCount += 1;
+        }
+        if ((f.type === 'status' || f.type === 'tag') && f.options && !f.options.includes(newVal)) {
+          f.options.push(newVal);
+        }
+        targetFieldLabel = f.label;
+        break;
+      }
+    }
+    if (updatedCount > 0) {
+      patches.push({
+        op: 'replace',
+        path: `/collections/${primaryColl.id}/records`,
+        summary: `批量将 ${updatedCount} 条记录的「${targetFieldLabel}」从「${oldVal}」更新为「${newVal}」`,
+      });
+      actions.push(`已批量将 ${updatedCount} 条记录的「${targetFieldLabel}」从「${oldVal}」改为「${newVal}」`);
+    }
+  }
+
+  // 12b. Add Pivot Summary block (e.g. "按状态分组汇总" / "加一个透视表")
+  if (/分组汇总|透视|汇总表|pivot|group\s*by/i.test(lower) && !removeMatch && primaryColl) {
+    const groupHintMatch = text.match(/(?:按|按照|group\s*by)\s*([^\s，,。的]+?)(?:的)?(?:分组|汇总|透视|统计)/i);
+    const groupHint = groupHintMatch?.[1]?.trim();
+    const groupField =
+      (groupHint
+        ? primaryColl.fields.find(
+            (f) => f.label.toLowerCase().includes(groupHint.toLowerCase()) || f.id.toLowerCase() === groupHint.toLowerCase(),
+          )
+        : undefined) ??
+      primaryColl.fields.find((f) => f.type === 'status' || f.type === 'tag') ??
+      primaryColl.fields[0];
+    const valueField = findMatchingField(primaryColl, text, true);
+    const agg: 'sum' | 'avg' | 'min' | 'max' = /均值|平均|avg/i.test(lower) ? 'avg' : /最大|最高|max/i.test(lower) ? 'max' : /最小|最低|min/i.test(lower) ? 'min' : 'sum';
+    if (groupField) {
+      const pivotNode: SurfaceNode = {
+        id: newSpecId('pivot'),
+        type: 'pivot-summary',
+        title: `按「${groupField.label}」分组透视汇总`,
+        collectionId: primaryColl.id,
+        groupField: groupField.id,
+        aggregate: agg,
+        showPercent: true,
+        ...(valueField ? { valueField: valueField.id } : {}),
+      };
+      next.surface.splice(Math.min(2, next.surface.length), 0, pivotNode);
+      patches.push({ op: 'add', path: '/surface/2', summary: `新增分组透视汇总「${pivotNode.title}」`, value: pivotNode });
+      actions.push(`已添加按「${groupField.label}」分组的透视汇总视图（支持点击行交叉筛选）`);
+    }
+  }
+
+  // 12c. Add Timeline / Gantt block (e.g. "加一个时间轴" / "甘特图")
+  if (/时间轴|甘特|路线图|timeline|gantt/i.test(lower) && !removeMatch && primaryColl) {
+    let dateFields = primaryColl.fields.filter((f) => f.type === 'date');
+    if (!dateFields.length && !primaryColl.dynamic) {
+      const todayMs = Date.now();
+      const startField: FieldDef = { id: 'start_date', label: '开始日期', type: 'date' };
+      const endField: FieldDef = { id: 'end_date', label: '结束日期', type: 'date' };
+      primaryColl.fields.push(startField, endField);
+      primaryColl.records.forEach((r, idx) => {
+        r.start_date = new Date(todayMs + idx * 3 * 86_400_000).toISOString().slice(0, 10);
+        r.end_date = new Date(todayMs + (idx * 3 + 4) * 86_400_000).toISOString().slice(0, 10);
+      });
+      dateFields = [startField, endField];
+    }
+    const startField = dateFields[0] ?? primaryColl.fields.find((f) => isNumericFieldType(f.type));
+    const endField = dateFields[1];
+    const labelField = primaryColl.fields.find((f) => f.type === 'text')?.id ?? primaryColl.fields[0].id;
+    const statusField = primaryColl.fields.find((f) => f.type === 'status' || f.type === 'tag')?.id;
+    if (startField && !next.surface.some((n) => n.type === 'timeline')) {
+      const tlNode: SurfaceNode = {
+        id: newSpecId('timeline'),
+        type: 'timeline',
+        title: `${primaryColl.name} · 甘特时间轴`,
+        collectionId: primaryColl.id,
+        labelField,
+        startField: startField.id,
+        ...(endField ? { endField: endField.id } : {}),
+        ...(statusField ? { statusField } : {}),
+      };
+      next.surface.splice(Math.min(2, next.surface.length), 0, tlNode);
+      patches.push({ op: 'add', path: '/surface/2', summary: '新增甘特时间轴视图', value: tlNode });
+      actions.push(`已添加「${tlNode.title}」甘特时间轴视图`);
+    }
+  }
+
   // 12. Add Progress List view
   if (/进度条|进度列表|目标进度|progress[\s-]?list/i.test(lower) && !removeMatch && primaryColl) {
     const numField = findMatchingField(primaryColl, text, true);
@@ -1789,14 +2154,43 @@ function applySingleMorphClause(
     actions.push('已追加可编辑明细数据表');
   }
 
-  if (/柱状图|条形图|折线图|曲线图|饼图|环形图|图表|chart|bar|line|donut|pie/i.test(lower) && !removeMatch && primaryColl) {
-    const chartType: ChartType = /折线|曲线|line/i.test(lower)
-      ? 'line'
-      : /饼|环形|占比|donut|pie/i.test(lower)
-        ? 'donut'
-        : /横向|horizontal/i.test(lower)
-          ? 'horizontal-bar'
-          : 'bar';
+  if (/柱状图|条形图|折线图|曲线图|面积图|饼图|环形图|散点图|象限图|图表|chart|bar|line|area|donut|pie|scatter|quadrant/i.test(lower) && !removeMatch && primaryColl) {
+    const isScatter = /散点|象限|scatter|quadrant/i.test(lower);
+    if (isScatter) {
+      const numFields = primaryColl.fields.filter((f) => isNumericFieldType(f.type));
+      if (numFields.length >= 2) {
+        const labelField = primaryColl.fields.find((f) => f.type === 'text')?.id ?? primaryColl.fields[0].id;
+        const scatterNode: SurfaceNode = {
+          id: newSpecId('scatter'),
+          type: 'chart',
+          title: `${numFields[0].label} vs ${numFields[1].label} · 二维象限图`,
+          chartType: 'scatter',
+          collectionId: primaryColl.id,
+          categoryField: labelField,
+          xField: numFields[0].id,
+          yField: numFields[1].id,
+          xLabel: numFields[0].label,
+          yLabel: numFields[1].label,
+          showQuadrants: true,
+          series: [{ id: newSpecId('series'), label: numFields[1].label, source: 'field', field: numFields[1].id, aggregate: 'sum' }],
+          height: 300,
+        };
+        next.surface.splice(Math.min(2, next.surface.length), 0, scatterNode);
+        patches.push({ op: 'add', path: '/surface/2', summary: '新增二维散点象限图', value: scatterNode });
+        actions.push(`已添加「${scatterNode.title}」`);
+        return;
+      }
+    }
+
+    const chartType: ChartType = /面积|area/i.test(lower)
+      ? 'area'
+      : /折线|曲线|line/i.test(lower)
+        ? 'line'
+        : /饼|环形|占比|donut|pie/i.test(lower)
+          ? 'donut'
+          : /横向|horizontal/i.test(lower)
+            ? 'horizontal-bar'
+            : 'bar';
     const numField = findMatchingField(primaryColl, text, true);
     const catField =
       (chartType === 'donut'
@@ -1804,10 +2198,17 @@ function applySingleMorphClause(
         : undefined) ??
       primaryColl.fields.find((f) => f.type === 'text')?.id ??
       primaryColl.fields[0].id;
+    const chartLabelMap: Record<string, string> = {
+      donut: '占比环形图',
+      line: '趋势折线图',
+      area: '趋势面积图',
+      'horizontal-bar': '横向条形图',
+      bar: '对比柱状图',
+    };
     const chartNode: SurfaceNode = {
       id: newSpecId('chart'),
       type: 'chart',
-      title: `${numField ? numField.label : '数量'} · ${chartType === 'donut' ? '占比环形图' : chartType === 'line' ? '趋势折线图' : '对比柱状图'}`,
+      title: `${numField ? numField.label : '数量'} · ${chartLabelMap[chartType] ?? '对比图'}`,
       chartType,
       collectionId: primaryColl.id,
       categoryField: catField,
@@ -1817,7 +2218,7 @@ function applySingleMorphClause(
           label: numField ? numField.label : '记录数',
           source: 'field',
           ...(numField ? { field: numField.id, aggregate: 'sum' as const } : { aggregate: 'count' as const }),
-          color: chartType === 'line' ? '#2563eb' : '#059669',
+          color: chartType === 'line' || chartType === 'area' ? '#2563eb' : '#059669',
         },
       ],
       height: 260,
