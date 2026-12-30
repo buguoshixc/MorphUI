@@ -14,7 +14,7 @@ export type VariableType = 'number' | 'boolean' | 'select' | 'text';
 export type FieldType = 'text' | 'number' | 'currency' | 'percent' | 'status' | 'tag' | 'date' | 'boolean';
 export type ComparisonOperator = '>' | '<' | '>=' | '<=' | '==' | '!=';
 export type FilterOperator = ComparisonOperator | 'contains';
-export type ChartType = 'bar' | 'horizontal-bar' | 'line' | 'donut';
+export type ChartType = 'bar' | 'horizontal-bar' | 'line' | 'area' | 'donut' | 'scatter';
 export type KpiFormat = 'number' | 'currency' | 'percent' | 'text';
 
 export interface VariableDef {
@@ -224,6 +224,13 @@ export interface ChartNode {
   series: ChartSeriesDef[];
   height?: number;
   stacked?: boolean;
+  /** Scatter / 2D quadrant plot fields (used when chartType === 'scatter'). */
+  xField?: string;
+  yField?: string;
+  sizeField?: string;
+  xLabel?: string;
+  yLabel?: string;
+  showQuadrants?: boolean;
 }
 
 export interface QuickAddNode {
@@ -269,6 +276,33 @@ export interface ProgressListNode {
   items?: ProgressListItem[];
 }
 
+export interface PivotSummaryNode {
+  id: string;
+  type: 'pivot-summary';
+  title?: string;
+  subtitle?: string;
+  collectionId: string;
+  groupField: string;
+  valueField?: string;
+  aggregate?: 'sum' | 'avg' | 'min' | 'max';
+  showPercent?: boolean;
+}
+
+export interface TimelineNode {
+  id: string;
+  type: 'timeline';
+  title?: string;
+  subtitle?: string;
+  collectionId: string;
+  labelField: string;
+  startField: string;
+  endField?: string;
+  durationField?: string;
+  statusField?: string;
+  ownerField?: string;
+  progressField?: string;
+}
+
 export type SurfaceNode =
   | KpiRowNode
   | ControlsNode
@@ -279,7 +313,9 @@ export type SurfaceNode =
   | ChartNode
   | QuickAddNode
   | CalloutNode
-  | ProgressListNode;
+  | ProgressListNode
+  | PivotSummaryNode
+  | TimelineNode;
 
 export type SurfaceNodeType = SurfaceNode['type'];
 
@@ -294,6 +330,8 @@ export const SURFACE_NODE_TYPES: SurfaceNodeType[] = [
   'quick-add',
   'callout',
   'progress-list',
+  'pivot-summary',
+  'timeline',
 ];
 
 export interface MorphAppSpec {
@@ -328,7 +366,7 @@ export const FIELD_TYPES: FieldType[] = ['text', 'number', 'currency', 'percent'
 export const COMPARISON_OPERATORS: ComparisonOperator[] = ['>', '<', '>=', '<=', '==', '!='];
 export const FILTER_OPERATORS: FilterOperator[] = ['>', '<', '>=', '<=', '==', '!=', 'contains'];
 export const HIGHLIGHT_TONES: Array<HighlightRule['tone']> = ['danger', 'warning', 'success', 'info'];
-export const CHART_TYPES: ChartType[] = ['bar', 'horizontal-bar', 'line', 'donut'];
+export const CHART_TYPES: ChartType[] = ['bar', 'horizontal-bar', 'line', 'area', 'donut', 'scatter'];
 export const KPI_FORMATS: KpiFormat[] = ['number', 'currency', 'percent', 'text'];
 export const NUMERIC_FIELD_TYPES: FieldType[] = ['number', 'currency', 'percent'];
 
@@ -1012,6 +1050,56 @@ function normalizeNode(raw: unknown, ctx: ValidationContext): SurfaceNode | null
       const collectionId = asString(raw.collectionId, '', 80);
       const coll = ctx.collectionMap.get(collectionId);
       const fieldMap = ctx.fieldMaps.get(collectionId);
+
+      // Scatter / 2D quadrant chart normalization
+      if (chartType === 'scatter') {
+        if (!coll || !fieldMap) return null;
+        const numericFields = coll.fields.filter((f) => isNumericFieldType(f.type));
+        let xField = asString(raw.xField, '', 80);
+        if (!xField || !fieldMap.has(xField) || !isNumericFieldType(fieldMap.get(xField)!.type)) {
+          xField = numericFields[0]?.id ?? '';
+        }
+        let yField = asString(raw.yField, '', 80);
+        if (!yField || !fieldMap.has(yField) || !isNumericFieldType(fieldMap.get(yField)!.type)) {
+          yField = numericFields.find((f) => f.id !== xField)?.id ?? numericFields[0]?.id ?? '';
+        }
+        if (!xField || !yField) return null;
+        const fallbackCategory =
+          coll.fields.find((f) => f.type === 'text')?.id ?? coll.fields[0]?.id ?? '';
+        let categoryField = asString(raw.categoryField, '', 80);
+        if (!fieldMap.has(categoryField)) categoryField = fallbackCategory;
+        const sizeFieldRaw = asString(raw.sizeField, '', 80);
+        const sizeField =
+          sizeFieldRaw && fieldMap.has(sizeFieldRaw) && isNumericFieldType(fieldMap.get(sizeFieldRaw)!.type)
+            ? sizeFieldRaw
+            : undefined;
+        const height = Math.round(asFiniteNumber(raw.height, 300));
+        const node: ChartNode = {
+          ...common,
+          type: 'chart',
+          chartType: 'scatter',
+          collectionId,
+          categoryField,
+          series: [
+            {
+              id: 'scatter_y',
+              label: fieldMap.get(yField)!.label,
+              source: 'field',
+              field: yField,
+              aggregate: 'sum',
+            },
+          ],
+          xField,
+          yField,
+          xLabel: asOptionalString(raw.xLabel, 60) ?? fieldMap.get(xField)!.label,
+          yLabel: asOptionalString(raw.yLabel, 60) ?? fieldMap.get(yField)!.label,
+          showQuadrants: raw.showQuadrants !== false,
+          height: Math.max(220, Math.min(500, height)),
+          ...(sizeField ? { sizeField } : {}),
+        };
+        return node;
+      }
+
       const usedSeriesIds = new Set<string>();
       const projectionSeries: ChartSeriesDef[] = [];
       const fieldSeries: ChartSeriesDef[] = [];
@@ -1173,6 +1261,88 @@ function normalizeNode(raw: unknown, ctx: ValidationContext): SurfaceNode | null
       if (targetValue > 0) node.targetValue = targetValue;
       const unit = asOptionalString(raw.unit, 20);
       if (unit) node.unit = unit;
+      return node;
+    }
+    case 'pivot-summary': {
+      const collectionId = asString(raw.collectionId, '', 80);
+      const coll = ctx.collectionMap.get(collectionId);
+      const fieldMap = ctx.fieldMaps.get(collectionId);
+      if (!coll || !fieldMap) return null;
+      let groupField = asString(raw.groupField, '', 80);
+      if (!fieldMap.has(groupField)) {
+        groupField =
+          coll.fields.find((f) => f.type === 'status' || f.type === 'tag')?.id ??
+          coll.fields.find((f) => f.type === 'text')?.id ??
+          coll.fields[0]?.id ??
+          '';
+      }
+      if (!groupField) return null;
+      const rawValueField = asString(raw.valueField, '', 80);
+      const valueField =
+        rawValueField && fieldMap.has(rawValueField) && isNumericFieldType(fieldMap.get(rawValueField)!.type)
+          ? rawValueField
+          : coll.fields.find((f) => isNumericFieldType(f.type))?.id;
+      const aggs = ['sum', 'avg', 'min', 'max'] as const;
+      const aggregate = aggs.includes(raw.aggregate as any) ? (raw.aggregate as 'sum' | 'avg' | 'min' | 'max') : 'sum';
+      const node: PivotSummaryNode = {
+        ...common,
+        type: 'pivot-summary',
+        collectionId,
+        groupField,
+        aggregate,
+        showPercent: raw.showPercent !== false,
+        ...(valueField ? { valueField } : {}),
+      };
+      return node;
+    }
+    case 'timeline': {
+      const collectionId = asString(raw.collectionId, '', 80);
+      const coll = ctx.collectionMap.get(collectionId);
+      const fieldMap = ctx.fieldMaps.get(collectionId);
+      if (!coll || !fieldMap) return null;
+      let labelField = asString(raw.labelField, '', 80);
+      if (!fieldMap.has(labelField)) {
+        labelField = coll.fields.find((f) => f.type === 'text')?.id ?? coll.fields[0]?.id ?? '';
+      }
+      let startField = asString(raw.startField, '', 80);
+      if (!fieldMap.has(startField)) {
+        startField =
+          coll.fields.find((f) => f.type === 'date')?.id ??
+          coll.fields.find((f) => isNumericFieldType(f.type))?.id ??
+          '';
+      }
+      if (!labelField || !startField) return null;
+      const endFieldRaw = asString(raw.endField, '', 80);
+      const endField = endFieldRaw && fieldMap.has(endFieldRaw) ? endFieldRaw : undefined;
+      const durationFieldRaw = asString(raw.durationField, '', 80);
+      const durationField =
+        durationFieldRaw && fieldMap.has(durationFieldRaw) && isNumericFieldType(fieldMap.get(durationFieldRaw)!.type)
+          ? durationFieldRaw
+          : undefined;
+      const statusFieldRaw = asString(raw.statusField, '', 80);
+      const statusField =
+        statusFieldRaw && fieldMap.has(statusFieldRaw)
+          ? statusFieldRaw
+          : coll.fields.find((f) => f.type === 'status' || f.type === 'tag')?.id;
+      const ownerFieldRaw = asString(raw.ownerField, '', 80);
+      const ownerField = ownerFieldRaw && fieldMap.has(ownerFieldRaw) ? ownerFieldRaw : undefined;
+      const progressFieldRaw = asString(raw.progressField, '', 80);
+      const progressField =
+        progressFieldRaw && fieldMap.has(progressFieldRaw) && isNumericFieldType(fieldMap.get(progressFieldRaw)!.type)
+          ? progressFieldRaw
+          : undefined;
+      const node: TimelineNode = {
+        ...common,
+        type: 'timeline',
+        collectionId,
+        labelField,
+        startField,
+        ...(endField ? { endField } : {}),
+        ...(durationField ? { durationField } : {}),
+        ...(statusField ? { statusField } : {}),
+        ...(ownerField ? { ownerField } : {}),
+        ...(progressField ? { progressField } : {}),
+      };
       return node;
     }
     default:

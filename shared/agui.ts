@@ -386,16 +386,57 @@ export function buildWebMcpContracts(spec: MorphAppSpec): WebMcpToolContract[] {
       },
     },
     {
+      name: 'morphui_bulk_mutate',
+      title: '批量增删改记录',
+      description: `在一次原子操作中批量插入、更新或删除「${spec.title}」中的多条记录，并自动生成时光机快照。`,
+      readOnlyHint: false,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          collectionId: {
+            type: 'string',
+            ...(collIds.length ? { enum: collIds } : {}),
+          },
+          operations: {
+            type: 'array',
+            description: '批量操作数组，每项包含 op (add|update|delete) 及对应参数',
+          },
+        },
+        required: ['operations'],
+      },
+    },
+    {
+      name: 'morphui_add_block',
+      title: '动态添加 A2UI 区块',
+      description: `向「${spec.title}」画布中动态追加一个受控 A2UI 组件区块（如 chart / pivot-summary / timeline / progress-list / kpi-row / callout）。`,
+      readOnlyHint: false,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          block: {
+            type: 'object',
+            description: 'A2UI SurfaceNode 规格对象，将自动通过 schema 校验器归一化',
+          },
+          position: {
+            type: 'string',
+            enum: ['top', 'bottom'],
+            description: '插入位置（默认 bottom）',
+          },
+        },
+        required: ['block'],
+      },
+    },
+    {
       name: 'morphui_morph_app',
       title: '自然语言原位重塑界面',
-      description: `用自然语言指令实时改造「${spec.title}」的 A2UI 组件树（如切换看板、添加图表、新增阈值高亮或滑块）。`,
+      description: `用自然语言指令实时改造「${spec.title}」的 A2UI 组件树（如切换看板、添加图表/时间轴/透视汇总、新增阈值高亮或滑块）。`,
       readOnlyHint: false,
       inputSchema: {
         type: 'object',
         properties: {
           instruction: {
             type: 'string',
-            description: '自然语言重塑指令，例如“切换成看板视图”或“把超过 5000 的标红”',
+            description: '自然语言重塑指令，例如“切换成看板视图”或“按状态分组汇总”',
           },
         },
         required: ['instruction'],

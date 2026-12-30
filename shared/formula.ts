@@ -427,9 +427,105 @@ function compareValues(a: FormulaValue, b: FormulaValue): number {
 /* Evaluator                                                           */
 /* ------------------------------------------------------------------ */
 
-const COLLECTION_FUNCTIONS = new Set(['SUM', 'AVG', 'MIN', 'MAX', 'MEDIAN', 'COUNT', 'COUNT_WHERE', 'SUM_WHERE', 'AVG_WHERE']);
-const MATH_FUNCTIONS = new Set(['ROUND', 'ABS', 'POW', 'CLAMP', 'PMT', 'FLOOR', 'CEIL', 'SQRT', 'MIN_VAL', 'MAX_VAL', 'COALESCE', 'CONCAT']);
+const COLLECTION_FUNCTIONS = new Set([
+  'SUM',
+  'AVG',
+  'MIN',
+  'MAX',
+  'MEDIAN',
+  'STDEV',
+  'PERCENTILE',
+  'SUMPRODUCT',
+  'COUNT',
+  'COUNT_WHERE',
+  'SUM_WHERE',
+  'AVG_WHERE',
+  'COUNT_IF',
+  'SUM_IF',
+  'AVG_IF',
+]);
+const MATH_FUNCTIONS = new Set([
+  'ROUND',
+  'ABS',
+  'POW',
+  'CLAMP',
+  'PMT',
+  'FLOOR',
+  'CEIL',
+  'SQRT',
+  'LOG',
+  'EXP',
+  'MIN_VAL',
+  'MAX_VAL',
+  'COALESCE',
+  'CONCAT',
+  'LOWER',
+  'UPPER',
+  'LEN',
+  'CONTAINS',
+  'DAYS_BETWEEN',
+  'TODAY',
+]);
 const SAFE_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+export interface FormulaFunctionDoc {
+  name: string;
+  signature: string;
+  category: 'aggregate' | 'math' | 'logic' | 'text' | 'date';
+  description: string;
+  example: string;
+}
+
+export const FORMULA_FUNCTION_DOCS: FormulaFunctionDoc[] = [
+  { name: 'SUM', signature: 'SUM(collection, field)', category: 'aggregate', description: '对集合指定数值字段求和', example: 'SUM(items, cost)' },
+  { name: 'AVG', signature: 'AVG(collection, field)', category: 'aggregate', description: '计算集合指定数值字段的平均值', example: 'AVG(items, score)' },
+  { name: 'MEDIAN', signature: 'MEDIAN(collection, field)', category: 'aggregate', description: '计算集合数值字段的中位数', example: 'MEDIAN(items, cost)' },
+  { name: 'STDEV', signature: 'STDEV(collection, field)', category: 'aggregate', description: '计算集合数值字段的标准差', example: 'STDEV(items, score)' },
+  { name: 'PERCENTILE', signature: 'PERCENTILE(collection, field, p)', category: 'aggregate', description: '计算第 p 百分位数（0~100）', example: 'PERCENTILE(items, latency, 95)' },
+  { name: 'SUMPRODUCT', signature: 'SUMPRODUCT(collection, fieldA, fieldB)', category: 'aggregate', description: '计算两个字段逐行乘积之和', example: 'SUMPRODUCT(items, price, qty)' },
+  { name: 'COUNT', signature: 'COUNT(collection[, field])', category: 'aggregate', description: '统计集合记录数或非空字段数', example: 'COUNT(items)' },
+  { name: 'COUNT_WHERE', signature: 'COUNT_WHERE(collection, field, value)', category: 'aggregate', description: '统计字段等于指定值的记录数', example: 'COUNT_WHERE(items, status, "已完成")' },
+  { name: 'SUM_WHERE', signature: 'SUM_WHERE(collection, targetField, condField, value)', category: 'aggregate', description: '条件等于求和', example: 'SUM_WHERE(expenses, actual, status, "已支付")' },
+  { name: 'AVG_WHERE', signature: 'AVG_WHERE(collection, targetField, condField, value)', category: 'aggregate', description: '条件等于求均值', example: 'AVG_WHERE(items, score, status, "已采购")' },
+  { name: 'COUNT_IF', signature: 'COUNT_IF(collection, field, op, value)', category: 'aggregate', description: '按运算符（>, <, >=, <=, ==, !=, contains）条件计数', example: 'COUNT_IF(items, cost, ">", 500)' },
+  { name: 'SUM_IF', signature: 'SUM_IF(collection, targetField, condField, op, value)', category: 'aggregate', description: '按运算符条件求和', example: 'SUM_IF(items, cost, score, ">=", 85)' },
+  { name: 'AVG_IF', signature: 'AVG_IF(collection, targetField, condField, op, value)', category: 'aggregate', description: '按运算符条件求均值', example: 'AVG_IF(items, score, cost, "<=", 500)' },
+  { name: 'IF', signature: 'IF(condition, thenValue, elseValue)', category: 'logic', description: '条件分支求值', example: 'IF(row.score >= 85, "推荐", "待定")' },
+  { name: 'COALESCE', signature: 'COALESCE(a, b, ...)', category: 'logic', description: '返回第一个非空值', example: 'COALESCE(row.owner, "未分配")' },
+  { name: 'ROUND', signature: 'ROUND(num, digits)', category: 'math', description: '四舍五入到指定小数位', example: 'ROUND(row.cost * 12, 0)' },
+  { name: 'CLAMP', signature: 'CLAMP(num, min, max)', category: 'math', description: '将数值限制在 [min, max] 区间', example: 'CLAMP(row.progress, 0, 100)' },
+  { name: 'POW', signature: 'POW(base, exp)', category: 'math', description: '幂运算', example: 'POW(1 + vars.rate / 100, 10)' },
+  { name: 'SQRT', signature: 'SQRT(num)', category: 'math', description: '平方根（负数返回 0）', example: 'SQRT(row.variance)' },
+  { name: 'PMT', signature: 'PMT(rate, nper, pv)', category: 'math', description: '等额本息每期还款额计算', example: 'ABS(PMT(0.04/12, 360, 1000000))' },
+  { name: 'CONCAT', signature: 'CONCAT(a, b, ...)', category: 'text', description: '拼接多个文本或数值', example: 'CONCAT(row.name, " (", row.status, ")")' },
+  { name: 'CONTAINS', signature: 'CONTAINS(text, substr)', category: 'text', description: '不区分大小写判断文本包含', example: 'CONTAINS(row.name, "AI")' },
+  { name: 'DAYS_BETWEEN', signature: 'DAYS_BETWEEN(startDate, endDate)', category: 'date', description: '计算两个日期之间相差的天数', example: 'DAYS_BETWEEN(row.start, row.end)' },
+  { name: 'TODAY', signature: 'TODAY()', category: 'date', description: '返回当天日期（YYYY-MM-DD）', example: 'DAYS_BETWEEN(TODAY(), row.due)' },
+];
+
+function matchFormulaOp(left: FormulaValue, opRaw: string, right: FormulaValue): boolean {
+  const op = opRaw.trim().toLowerCase();
+  if (op === 'contains') {
+    return toStringValue(left).toLowerCase().includes(toStringValue(right).toLowerCase());
+  }
+  switch (op) {
+    case '>':
+      return compareValues(left, right) > 0;
+    case '<':
+      return compareValues(left, right) < 0;
+    case '>=':
+      return compareValues(left, right) >= 0;
+    case '<=':
+      return compareValues(left, right) <= 0;
+    case '==':
+    case '=':
+      return valuesEqual(left, right);
+    case '!=':
+      return !valuesEqual(left, right);
+    default:
+      throw new FormulaError(`Unsupported operator "${opRaw}"`);
+  }
+}
 
 function ownValue(target: Record<string, unknown> | undefined, key: string): unknown {
   if (!target || SAFE_KEYS.has(key)) return undefined;
@@ -532,6 +628,66 @@ function evalCall(node: Extract<FormulaNode, { type: 'Call' }>, env: FormulaEnv,
       const sum = matched.reduce((a, b) => a + b, 0);
       return name === 'SUM_WHERE' ? sum : sum / matched.length;
     }
+    if (name === 'COUNT_IF') {
+      if (args.length !== 4) throw new FormulaError('COUNT_IF expects 4 arguments (collection, field, op, value)');
+      const coll = resolveCollection(args[0], env);
+      const field = resolveFieldName(args[1]);
+      const op = toStringValue(evalNode(args[2], env, depth));
+      const target = evalNode(args[3], env, depth);
+      return collectionValues(coll, field, env, depth).filter((v) => matchFormulaOp(v, op, target)).length;
+    }
+    if (name === 'SUM_IF' || name === 'AVG_IF') {
+      if (args.length !== 5) throw new FormulaError(`${name} expects 5 arguments (collection, targetField, condField, op, value)`);
+      const coll = resolveCollection(args[0], env);
+      const targetField = resolveFieldName(args[1]);
+      const condField = resolveFieldName(args[2]);
+      const op = toStringValue(evalNode(args[3], env, depth));
+      const expected = evalNode(args[4], env, depth);
+      const targetVals = collectionValues(coll, targetField, env, depth);
+      const condVals = collectionValues(coll, condField, env, depth);
+      const matched: number[] = [];
+      for (let i = 0; i < targetVals.length; i++) {
+        if (matchFormulaOp(condVals[i] ?? null, op, expected)) {
+          const n = toNumberOrNull(targetVals[i]);
+          if (n !== null) matched.push(n);
+        }
+      }
+      if (!matched.length) return 0;
+      const sum = matched.reduce((a, b) => a + b, 0);
+      return name === 'SUM_IF' ? sum : sum / matched.length;
+    }
+    if (name === 'PERCENTILE') {
+      if (args.length !== 3) throw new FormulaError('PERCENTILE expects 3 arguments (collection, field, p)');
+      const coll = resolveCollection(args[0], env);
+      const field = resolveFieldName(args[1]);
+      const pRaw = toNumber(evalNode(args[2], env, depth));
+      const p = Math.max(0, Math.min(100, pRaw)) / 100;
+      const values = collectionValues(coll, field, env, depth)
+        .map((v) => toNumberOrNull(v))
+        .filter((n): n is number => n !== null)
+        .sort((a, b) => a - b);
+      if (!values.length) return 0;
+      if (values.length === 1) return values[0];
+      const pos = p * (values.length - 1);
+      const lo = Math.floor(pos);
+      const hi = Math.ceil(pos);
+      const frac = pos - lo;
+      return values[lo] + (values[hi] - values[lo]) * frac;
+    }
+    if (name === 'SUMPRODUCT') {
+      if (args.length !== 3) throw new FormulaError('SUMPRODUCT expects 3 arguments (collection, fieldA, fieldB)');
+      const coll = resolveCollection(args[0], env);
+      const fieldA = resolveFieldName(args[1]);
+      const fieldB = resolveFieldName(args[2]);
+      const valsA = collectionValues(coll, fieldA, env, depth);
+      const valsB = collectionValues(coll, fieldB, env, depth);
+      let total = 0;
+      const len = Math.min(valsA.length, valsB.length);
+      for (let i = 0; i < len; i++) {
+        total += toNumber(valsA[i]) * toNumber(valsB[i]);
+      }
+      return total;
+    }
     if (args.length !== 2) throw new FormulaError(`${name} expects 2 arguments`);
     const coll = resolveCollection(args[0], env);
     const field = resolveFieldName(args[1]);
@@ -544,6 +700,12 @@ function evalCall(node: Extract<FormulaNode, { type: 'Call' }>, env: FormulaEnv,
     if (name === 'SUM') return values.reduce((a, b) => a + b, 0);
     if (name === 'AVG') return values.length ? values.reduce((a, b) => a + b, 0) / values.length : 0;
     if (name === 'MIN') return values.length ? Math.min(...values) : 0;
+    if (name === 'STDEV') {
+      if (values.length <= 1) return 0;
+      const mean = values.reduce((a, b) => a + b, 0) / values.length;
+      const variance = values.reduce((acc, v) => acc + (v - mean) ** 2, 0) / values.length;
+      return Math.sqrt(variance);
+    }
     if (name === 'MEDIAN') {
       if (!values.length) return 0;
       const sorted = [...values].sort((a, b) => a - b);
@@ -578,6 +740,49 @@ function evalCall(node: Extract<FormulaNode, { type: 'Call' }>, env: FormulaEnv,
       if (evaluated.length !== 1) throw new FormulaError('SQRT expects 1 argument');
       const n = toNumber(evaluated[0]);
       return n < 0 ? 0 : Math.sqrt(n);
+    }
+    if (name === 'LOG') {
+      if (evaluated.length < 1 || evaluated.length > 2) throw new FormulaError('LOG expects 1 or 2 arguments');
+      const n = toNumber(evaluated[0]);
+      if (n <= 0) return 0;
+      if (evaluated.length === 2) {
+        const base = toNumber(evaluated[1]);
+        if (base <= 0 || base === 1) return 0;
+        return Math.log(n) / Math.log(base);
+      }
+      return Math.log(n);
+    }
+    if (name === 'EXP') {
+      if (evaluated.length !== 1) throw new FormulaError('EXP expects 1 argument');
+      const result = Math.exp(toNumber(evaluated[0]));
+      return Number.isFinite(result) ? result : 0;
+    }
+    if (name === 'LOWER') {
+      if (evaluated.length !== 1) throw new FormulaError('LOWER expects 1 argument');
+      return toStringValue(evaluated[0]).toLowerCase();
+    }
+    if (name === 'UPPER') {
+      if (evaluated.length !== 1) throw new FormulaError('UPPER expects 1 argument');
+      return toStringValue(evaluated[0]).toUpperCase();
+    }
+    if (name === 'LEN') {
+      if (evaluated.length !== 1) throw new FormulaError('LEN expects 1 argument');
+      return toStringValue(evaluated[0]).length;
+    }
+    if (name === 'CONTAINS') {
+      if (evaluated.length !== 2) throw new FormulaError('CONTAINS expects 2 arguments');
+      return toStringValue(evaluated[0]).toLowerCase().includes(toStringValue(evaluated[1]).toLowerCase());
+    }
+    if (name === 'TODAY') {
+      if (evaluated.length !== 0) throw new FormulaError('TODAY expects 0 arguments');
+      return new Date().toISOString().slice(0, 10);
+    }
+    if (name === 'DAYS_BETWEEN') {
+      if (evaluated.length !== 2) throw new FormulaError('DAYS_BETWEEN expects 2 arguments');
+      const t1 = Date.parse(toStringValue(evaluated[0]));
+      const t2 = Date.parse(toStringValue(evaluated[1]));
+      if (Number.isNaN(t1) || Number.isNaN(t2)) return 0;
+      return Math.round((t2 - t1) / 86_400_000);
     }
     if (name === 'MIN_VAL') {
       if (!evaluated.length) throw new FormulaError('MIN_VAL expects at least 1 argument');
@@ -750,6 +955,16 @@ export function tryEvaluateFormula(formula: string, env: FormulaEnv = {}): Formu
     return { ok: true, value: normalizeResult(evalNode(ast, env, env.depth ?? 0)) };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : 'Invalid formula' };
+  }
+}
+
+/** Validate formula syntax without requiring a full runtime environment. */
+export function validateFormulaSyntax(formula: string): { ok: true } | { ok: false; error: string } {
+  try {
+    parseFormula(formula);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : '公式语法无效' };
   }
 }
 

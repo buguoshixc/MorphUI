@@ -35,18 +35,21 @@ Schema overview:
     { "id": string, "type": "kpi-row", "title"?: string, "items": [{ "label": string, "formula": string, "format": "number"|"currency"|"percent"|"text", "unit"?: string, "tone"?: "accent"|"success"|"warning"|"danger"|"info"|"neutral" }] },
     { "id": string, "type": "controls", "title"?: string, "variableIds": string[], "columns"?: number },
     { "id": string, "type": "decision-matrix", "title"?: string, "collectionId": string, "labelField": string, "criteria": [{ "field": string, "label": string, "weightVarId": string, "direction"?: "higher"|"lower" }] },
-    { "id": string, "type": "chart", "title"?: string, "chartType": "bar"|"horizontal-bar"|"line"|"donut", "collectionId": string, "categoryField": string, "series": [{ "id": string, "label": string, "source": "field", "field": string, "aggregate": "sum"|"avg"|"min"|"max"|"count" }] },
+    { "id": string, "type": "chart", "title"?: string, "chartType": "bar"|"horizontal-bar"|"line"|"area"|"donut"|"scatter", "collectionId": string, "categoryField": string, "stacked"?: boolean, "xField"?: string, "yField"?: string, "sizeField"?: string, "showQuadrants"?: boolean, "series": [{ "id": string, "label": string, "source": "field", "field": string, "aggregate": "sum"|"avg"|"min"|"max"|"count" }] },
+    { "id": string, "type": "pivot-summary", "title"?: string, "collectionId": string, "groupField": string, "valueField"?: string, "aggregate"?: "sum"|"avg"|"min"|"max" },
+    { "id": string, "type": "timeline", "title"?: string, "collectionId": string, "labelField": string, "startField": string, "endField"?: string, "durationField"?: string, "statusField"?: string, "ownerField"?: string, "progressField"?: string },
     { "id": string, "type": "progress-list", "title"?: string, "collectionId"?: string, "labelField"?: string, "valueField"?: string, "targetField"?: string, "items"?: [{ "label": string, "currentFormula": string, "targetFormula": string, "unit"?: string }] },
     { "id": string, "type": "kanban", "title"?: string, "collectionId": string, "groupField": string, "columns": [{ "key": string, "label": string, "tone"?: string, "wipLimit"?: number }] },
     { "id": string, "type": "card-grid", "title"?: string, "collectionId": string, "titleField": string, "badgeField"?: string, "metricField"?: string },
-    { "id": string, "type": "data-table", "title"?: string, "collectionId": string, "sortable": true, "filterable": true, "editable": true, "exportable": true },
+    { "id": string, "type": "data-table", "title"?: string, "collectionId": string, "sortable": true, "filterable": true, "editable": true, "exportable": true, "pageSize"?: number },
     { "id": string, "type": "quick-add", "title"?: string, "collectionId": string, "submitLabel"?: string },
     { "id": string, "type": "callout", "title"?: string, "body": string, "tone"?: "info"|"success"|"warning"|"danger" }
   ],
+  "filter"?: { "collectionId": string, "field": string, "operator": ">"|"<"|">="|"<="|"=="|"!="|"contains", "value": any, "label"?: string },
   "suggestedMorphs": string[]
 }
 
-Formula functions allowed: SUM(coll, field), AVG(coll, field), MIN(coll, field), MAX(coll, field), MEDIAN(coll, field), COUNT(coll), COUNT_WHERE(coll, field, value), SUM_WHERE(coll, targetField, condField, condValue), AVG_WHERE(coll, targetField, condField, condValue), ROUND(n, digits), FLOOR(n), CEIL(n), SQRT(n), ABS(n), POW(a, b), IF(cond, a, b), CLAMP(n, lo, hi), MIN_VAL(...), MAX_VAL(...), COALESCE(...), CONCAT(...), PMT(rate, nper, pv). Use vars.<id> and row.<field>.
+Formula functions allowed: SUM, AVG, MIN, MAX, MEDIAN, STDEV, PERCENTILE(coll, field, p), SUMPRODUCT(coll, fieldA, fieldB), COUNT, COUNT_WHERE, SUM_WHERE, AVG_WHERE, COUNT_IF(coll, field, op, val), SUM_IF(coll, targetField, condField, op, val), AVG_IF(coll, targetField, condField, op, val), ROUND, FLOOR, CEIL, SQRT, LOG, EXP, ABS, POW, IF, CLAMP, MIN_VAL, MAX_VAL, COALESCE, CONCAT, LOWER, UPPER, LEN, CONTAINS, DAYS_BETWEEN, TODAY, PMT. Use vars.<id> and row.<field>.
 Match the user's language (Chinese or English). Provide realistic, rich sample records if no raw data is given.`;
 
 export function validateLlmBaseUrl(baseUrl: string): { ok: true; normalized: string } | { ok: false; error: string } {
@@ -157,6 +160,7 @@ export async function morphWithLlm(
     variables: currentSpec.variables,
     collections: currentSpec.collections,
     highlights: currentSpec.highlights,
+    filter: currentSpec.filter,
     surface: currentSpec.surface,
     suggestedMorphs: currentSpec.suggestedMorphs,
   })}\n\nMorph Instruction: ${instruction}\n\nReturn the COMPLETE updated MorphAppSpec JSON while preserving existing user records unless asked to modify them.`;
