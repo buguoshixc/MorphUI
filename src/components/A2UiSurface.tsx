@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  AreaChart,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -10,11 +11,15 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Columns3,
+  Copy,
+  Crosshair,
   Download,
   Filter,
   GripVertical,
   Info,
   Kanban,
+  Layers,
   LayoutGrid,
   LineChart,
   PieChart,
@@ -38,10 +43,13 @@ import type {
   KanbanNode,
   KpiRowNode,
   MorphAppSpec,
+  PivotSummaryNode,
   ProgressListNode,
   QuickAddNode,
   SurfaceNode,
+  TimelineNode,
   Tone,
+  ViewFilterDef,
 } from '@shared/a2ui';
 import { defaultFieldValue, isNumericFieldType } from '@shared/a2ui';
 import {
@@ -57,7 +65,10 @@ import {
   compareOperator,
   evaluateChartData,
   evaluateDecisionMatrix,
+  evaluatePivotSummary,
   evaluateProgressList,
+  evaluateScatterData,
+  evaluateTimeline,
   matchCellHighlight,
   matchesViewFilter,
   resolveCollectionRecords,
@@ -69,11 +80,15 @@ export interface SurfaceActions {
   onAddRecord: (collectionId: string, record: Record<string, any>) => void;
   onUpdateRecord: (collectionId: string, recordId: string, patch: Record<string, any>) => void;
   onDeleteRecord: (collectionId: string, recordId: string) => void;
+  onDuplicateRecord?: (collectionId: string, recordId: string) => void;
+  onSetFilter?: (filter: ViewFilterDef) => void;
   onClearFilter?: () => void;
   onMoveNode?: (nodeId: string, direction: 'up' | 'down') => void;
   onRemoveNode?: (nodeId: string) => void;
   onChangeChartType?: (nodeId: string, chartType: ChartType) => void;
+  onToggleChartStacked?: (nodeId: string) => void;
   onSwitchCollectionView?: (nodeId: string, targetType: 'data-table' | 'kanban' | 'card-grid') => void;
+  onOpenColumnBuilder?: (collectionId: string) => void;
 }
 
 interface A2UiSurfaceProps {
@@ -642,6 +657,16 @@ const DataTableView: React.FC<{
               />
             </div>
           )}
+          {canEdit && actions.onOpenColumnBuilder && (
+            <button
+              type="button"
+              onClick={() => actions.onOpenColumnBuilder!(coll.id)}
+              title="新增普通列或实时公式计算列"
+              className="inline-flex items-center gap-1 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1 text-xs font-medium text-accent hover:bg-accent hover:text-accent-ink transition-colors"
+            >
+              <Columns3 className="h-3.5 w-3.5" /> + 列
+            </button>
+          )}
           {node.exportable && (
             <button
               type="button"
@@ -740,15 +765,27 @@ const DataTableView: React.FC<{
                   );
                 })}
                 {canEdit && (
-                  <td className="px-2 py-2 text-right">
-                    <button
-                      type="button"
-                      onClick={() => actions.onDeleteRecord(coll.id, row.id)}
-                      title="删除记录"
-                      className="rounded p-1 text-faint opacity-60 hover:bg-rose-500/10 hover:text-rose-600 group-hover:opacity-100"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                  <td className="px-2 py-2 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center gap-0.5">
+                      {actions.onDuplicateRecord && (
+                        <button
+                          type="button"
+                          onClick={() => actions.onDuplicateRecord!(coll.id, row.id)}
+                          title="复制此记录"
+                          className="rounded p-1 text-faint opacity-60 hover:bg-accent/10 hover:text-accent group-hover:opacity-100"
+                        >
+                          <Copy className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => actions.onDeleteRecord(coll.id, row.id)}
+                        title="删除记录"
+                        className="rounded p-1 text-faint opacity-60 hover:bg-rose-500/10 hover:text-rose-600 group-hover:opacity-100"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </td>
                 )}
               </tr>
@@ -1098,12 +1135,14 @@ const CardGridView: React.FC<{
   );
 };
 
-/* ---- Chart (with inline 1-click chart type switcher) ---- */
+/* ---- Chart (with inline 1-click chart type switcher + BI cross-filtering) ---- */
 const CHART_SWITCH_OPTIONS: Array<{ type: ChartType; label: string; icon: React.ReactNode }> = [
   { type: 'bar', label: '柱状', icon: <BarChart3 className="h-3 w-3" /> },
   { type: 'horizontal-bar', label: '横向', icon: <BarChart3 className="h-3 w-3 rotate-90" /> },
   { type: 'line', label: '折线', icon: <LineChart className="h-3 w-3" /> },
+  { type: 'area', label: '面积', icon: <AreaChart className="h-3 w-3" /> },
   { type: 'donut', label: '环形', icon: <PieChart className="h-3 w-3" /> },
+  { type: 'scatter', label: '象限', icon: <Crosshair className="h-3 w-3" /> },
 ];
 
 const ChartBlockView: React.FC<{
@@ -1113,38 +1152,326 @@ const ChartBlockView: React.FC<{
   meta?: BlockControlsMeta;
 }> = ({ spec, node, actions, meta }) => {
   const data = useMemo(() => evaluateChartData(spec, node), [spec, node]);
+  const scatterData = useMemo(
+    () => (node.chartType === 'scatter' ? evaluateScatterData(spec, node) : undefined),
+    [spec, node],
+  );
+  const coll = spec.collections.find((c) => c.id === node.collectionId);
+  const numFieldCount = coll ? coll.fields.filter((f) => isNumericFieldType(f.type)).length : 0;
   const isProjection = !node.collectionId && node.series.some((s) => s.source === 'projection');
   const options = isProjection
-    ? CHART_SWITCH_OPTIONS.filter((o) => o.type === 'line' || o.type === 'bar')
-    : CHART_SWITCH_OPTIONS;
+    ? CHART_SWITCH_OPTIONS.filter((o) => o.type === 'line' || o.type === 'area' || o.type === 'bar')
+    : CHART_SWITCH_OPTIONS.filter((o) => o.type !== 'scatter' || numFieldCount >= 2);
+
+  const canCrossFilter = Boolean(node.collectionId && node.categoryField && actions.onSetFilter && !isProjection);
+  const activeCategory =
+    canCrossFilter &&
+    spec.filter &&
+    spec.filter.collectionId === node.collectionId &&
+    spec.filter.field === node.categoryField &&
+    spec.filter.operator === '=='
+      ? String(spec.filter.value)
+      : null;
+
+  const handleSelectCategory = canCrossFilter
+    ? (category: string) => {
+        if (activeCategory === category) {
+          actions.onClearFilter?.();
+          return;
+        }
+        const fieldLabel = coll?.fields.find((f) => f.id === node.categoryField)?.label ?? node.categoryField!;
+        actions.onSetFilter!({
+          collectionId: node.collectionId!,
+          field: node.categoryField!,
+          operator: '==',
+          value: category,
+          label: `${fieldLabel} = ${category}`,
+        });
+      }
+    : undefined;
 
   return (
     <CardShell
       title={node.title ?? '数据可视化图表'}
-      subtitle={node.subtitle}
+      subtitle={node.subtitle ?? (canCrossFilter ? '点击柱条、扇区或气泡即可联动全局交叉筛选（再次点击取消）' : undefined)}
       meta={meta}
       right={
-        actions.onChangeChartType ? (
-          <div className="inline-flex items-center rounded-lg border border-line bg-panel-2/60 p-0.5">
-            {options.map((opt) => (
-              <button
-                key={opt.type}
-                type="button"
-                onClick={() => opt.type !== node.chartType && actions.onChangeChartType!(node.id, opt.type)}
-                title={`切换为${opt.label}图`}
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                  node.chartType === opt.type ? 'bg-panel text-accent shadow-sm' : 'text-muted hover:text-ink'
-                }`}
-              >
-                {opt.icon}
-                <span className="hidden sm:inline">{opt.label}</span>
-              </button>
-            ))}
-          </div>
-        ) : undefined
+        <div className="flex flex-wrap items-center gap-1.5">
+          {node.chartType === 'bar' && node.series.length > 1 && actions.onToggleChartStacked && (
+            <button
+              type="button"
+              onClick={() => actions.onToggleChartStacked!(node.id)}
+              title="切换分组 / 堆叠柱状图"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                node.stacked
+                  ? 'border-accent bg-accent/10 text-accent'
+                  : 'border-line bg-panel text-muted hover:text-ink'
+              }`}
+            >
+              <Layers className="h-3 w-3" /> 堆叠
+            </button>
+          )}
+          {actions.onChangeChartType && (
+            <div className="inline-flex items-center rounded-lg border border-line bg-panel-2/60 p-0.5">
+              {options.map((opt) => (
+                <button
+                  key={opt.type}
+                  type="button"
+                  onClick={() => opt.type !== node.chartType && actions.onChangeChartType!(node.id, opt.type)}
+                  title={`切换为${opt.label}图`}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                    node.chartType === opt.type ? 'bg-panel text-accent shadow-sm' : 'text-muted hover:text-ink'
+                  }`}
+                >
+                  {opt.icon}
+                  <span className="hidden sm:inline">{opt.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       }
     >
-      <SvgChart chartType={node.chartType} data={data} height={node.height} stacked={node.stacked} />
+      <SvgChart
+        chartType={node.chartType}
+        data={data}
+        scatterData={scatterData}
+        height={node.height}
+        stacked={node.stacked}
+        activeCategory={activeCategory}
+        onSelectCategory={handleSelectCategory}
+      />
+    </CardShell>
+  );
+};
+
+/* ---- Pivot Summary (Group-By Aggregation Matrix with Click Cross-Filter) ---- */
+const PivotSummaryView: React.FC<{
+  spec: MorphAppSpec;
+  node: PivotSummaryNode;
+  actions: SurfaceActions;
+  meta?: BlockControlsMeta;
+}> = ({ spec, node, actions, meta }) => {
+  const pivot = useMemo(() => evaluatePivotSummary(spec, node), [spec, node]);
+  if (!pivot.rows.length) return null;
+
+  const activeGroup =
+    spec.filter &&
+    spec.filter.collectionId === node.collectionId &&
+    spec.filter.field === node.groupField &&
+    spec.filter.operator === '=='
+      ? String(spec.filter.value)
+      : null;
+
+  const toggleGroupFilter = (group: string) => {
+    if (!actions.onSetFilter) return;
+    if (activeGroup === group) {
+      actions.onClearFilter?.();
+      return;
+    }
+    actions.onSetFilter({
+      collectionId: node.collectionId,
+      field: node.groupField,
+      operator: '==',
+      value: group,
+      label: `${pivot.groupLabel} = ${group}`,
+    });
+  };
+
+  return (
+    <CardShell
+      title={node.title ?? `按「${pivot.groupLabel}」分组透视汇总`}
+      subtitle={node.subtitle ?? '点击任意分组行即可联动全局筛选，再次点击恢复全部'}
+      meta={meta}
+      right={
+        <span className="rounded-full border border-line bg-panel-2/60 px-2.5 py-0.5 font-mono text-[11px] text-muted">
+          {pivot.rows.length} 分组 · {pivot.totalCount} 条
+        </span>
+      }
+    >
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-left text-xs">
+          <thead>
+            <tr className="border-b border-line text-[11px] font-semibold uppercase tracking-wide text-muted">
+              <th className="px-3 py-2">{pivot.groupLabel}</th>
+              <th className="px-3 py-2 text-right">记录数</th>
+              {node.showPercent !== false && <th className="px-3 py-2 text-right">数量占比</th>}
+              {pivot.valueLabel && (
+                <>
+                  <th className="px-3 py-2 text-right">
+                    {pivot.valueLabel} ({pivot.aggregate.toUpperCase()})
+                  </th>
+                  <th className="px-3 py-2 text-right hidden sm:table-cell">均值</th>
+                </>
+              )}
+              <th className="w-36 px-3 py-2">分布</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line/70">
+            {pivot.rows.map((row) => {
+              const isActive = activeGroup === row.group;
+              return (
+                <tr
+                  key={row.group}
+                  onClick={() => toggleGroupFilter(row.group)}
+                  className={`transition-colors ${
+                    actions.onSetFilter ? 'cursor-pointer' : ''
+                  } ${isActive ? 'bg-accent/10' : 'hover:bg-panel-2/50'}`}
+                >
+                  <td className="px-3 py-2.5 font-semibold text-ink">
+                    <span className="inline-flex items-center gap-1.5">
+                      {isActive && <span className="h-2 w-2 rounded-full bg-accent" />}
+                      {row.group}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono text-ink">{row.count}</td>
+                  {node.showPercent !== false && (
+                    <td className="px-3 py-2.5 text-right font-mono text-muted">{row.countShare}%</td>
+                  )}
+                  {pivot.valueLabel && (
+                    <>
+                      <td className="px-3 py-2.5 text-right font-mono font-semibold text-accent">
+                        {formatCellValue(row.metricValue, pivot.valueType)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-mono text-muted hidden sm:table-cell">
+                        {formatCellValue(row.avg, pivot.valueType)}
+                      </td>
+                    </>
+                  )}
+                  <td className="px-3 py-2.5">
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-panel-2">
+                      <div
+                        className="h-full rounded-full bg-accent transition-all duration-300"
+                        style={{ width: `${Math.max(4, Math.min(100, row.metricShare))}%` }}
+                      />
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </CardShell>
+  );
+};
+
+/* ---- Timeline / Gantt View ---- */
+const TimelineView: React.FC<{
+  spec: MorphAppSpec;
+  node: TimelineNode;
+  actions: SurfaceActions;
+  meta?: BlockControlsMeta;
+}> = ({ spec, node, actions, meta }) => {
+  const tl = useMemo(() => evaluateTimeline(spec, node), [spec, node]);
+  const coll = spec.collections.find((c) => c.id === node.collectionId);
+  const statusDef = node.statusField ? coll?.fields.find((f) => f.id === node.statusField) : undefined;
+  const canCycleStatus = Boolean(coll && !coll.dynamic && statusDef?.options && statusDef.options.length > 1);
+
+  if (!tl.items.length) return null;
+
+  const cycleStatus = (itemId: string, currentStatus: string | undefined) => {
+    if (!canCycleStatus || !coll || !statusDef?.options) return;
+    const opts = statusDef.options;
+    const idx = opts.indexOf(currentStatus ?? '');
+    const nextStatus = opts[(idx + 1) % opts.length];
+    actions.onUpdateRecord(coll.id, itemId, { [statusDef.id]: nextStatus });
+  };
+
+  return (
+    <CardShell
+      title={node.title ?? '项目甘特时间轴'}
+      subtitle={node.subtitle ?? (canCycleStatus ? '点击右侧状态标签可一键流转里程碑状态' : undefined)}
+      meta={meta}
+      right={
+        <span className="rounded-full border border-line bg-panel-2/60 px-2.5 py-0.5 font-mono text-[11px] text-muted">
+          {tl.items.length} 项排期
+        </span>
+      }
+    >
+      <div className="space-y-3">
+        {/* Time Axis Header */}
+        <div className="grid grid-cols-12 items-center gap-3 text-[10px] font-mono text-faint">
+          <div className="col-span-4 font-sans text-[11px] font-semibold text-muted">事项 / 负责人</div>
+          <div className="relative col-span-6 h-4">
+            {tl.ticks.map((t, idx) => (
+              <span
+                key={idx}
+                className="absolute top-0 -translate-x-1/2 whitespace-nowrap"
+                style={{ left: `${t.pct}%` }}
+              >
+                {t.label}
+              </span>
+            ))}
+          </div>
+          <div className="col-span-2 text-right font-sans text-[11px] font-semibold text-muted">状态</div>
+        </div>
+
+        {/* Rows */}
+        <div className="relative space-y-2.5">
+          {tl.items.map((item) => (
+            <div
+              key={item.id}
+              className="grid grid-cols-12 items-center gap-3 rounded-lg border border-line/70 bg-panel-2/30 px-2.5 py-2"
+            >
+              <div className="col-span-4 min-w-0">
+                <div className="truncate text-xs font-semibold text-ink" title={item.label}>
+                  {item.label}
+                </div>
+                <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-faint">
+                  <span>
+                    {item.startRaw} → {item.endRaw}
+                  </span>
+                  <span>({item.durationDays}d)</span>
+                  {item.owner && <span className="font-sans text-muted">@{item.owner}</span>}
+                </div>
+              </div>
+
+              <div className="relative col-span-6 h-6 rounded-md bg-panel-2/80">
+                {tl.todayPct !== null && (
+                  <div
+                    className="pointer-events-none absolute inset-y-0 z-10 w-0.5 bg-rose-500/75"
+                    style={{ left: `${tl.todayPct}%` }}
+                    title="今日参考线"
+                  />
+                )}
+                <div
+                  className={`absolute top-1 h-4 overflow-hidden rounded-md shadow-sm transition-all duration-300 ${TONE_BAR[item.tone]}`}
+                  style={{ left: `${item.leftPct}%`, width: `${item.widthPct}%`, opacity: 0.9 }}
+                  title={`${item.label}: ${item.startRaw} ~ ${item.endRaw} (${item.durationDays}d)`}
+                >
+                  {item.progress !== undefined && (
+                    <div
+                      className="h-full bg-white/30"
+                      style={{ width: `${Math.max(0, Math.min(100, item.progress))}%` }}
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div className="col-span-2 flex justify-end">
+                {item.status ? (
+                  <button
+                    type="button"
+                    disabled={!canCycleStatus}
+                    onClick={() => cycleStatus(item.id, item.status)}
+                    title={canCycleStatus ? '点击切换下一状态' : undefined}
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold transition-opacity ${
+                      TONE_BADGE[item.tone]
+                    } ${canCycleStatus ? 'cursor-pointer hover:opacity-80' : 'cursor-default'}`}
+                  >
+                    {item.status}
+                  </button>
+                ) : (
+                  <span className="font-mono text-[10px] text-faint">
+                    {item.progress !== undefined ? `${item.progress}%` : `${item.durationDays}d`}
+                  </span>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
     </CardShell>
   );
 };
@@ -1292,6 +1619,10 @@ export const A2UiSurface: React.FC<A2UiSurfaceProps> = ({ spec, actions }) => {
         return <CardGridView key={node.id} spec={spec} node={node} actions={actions} meta={meta} />;
       case 'chart':
         return <ChartBlockView key={node.id} spec={spec} node={node} actions={actions} meta={meta} />;
+      case 'pivot-summary':
+        return <PivotSummaryView key={node.id} spec={spec} node={node} actions={actions} meta={meta} />;
+      case 'timeline':
+        return <TimelineView key={node.id} spec={spec} node={node} actions={actions} meta={meta} />;
       case 'quick-add':
         return <QuickAddView key={node.id} spec={spec} node={node} onAddRecord={actions.onAddRecord} meta={meta} />;
       case 'callout':
